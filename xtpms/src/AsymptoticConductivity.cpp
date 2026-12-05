@@ -396,6 +396,11 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			remeshOpts.adaptiveEps = opts.remeshOpts.adaptiveEps;
 		remeshOpts.maxEuclideanEdgeFracOfMinPeriod = userFrac;
 		remeshOpts.failureDumpDir = userFailDir;
+		const double lenScale = opts.remeshOpts.targetLengthScale;
+		if (lenScale > 0.0 && std::abs(lenScale - 1.0) > 1e-12) {
+			remeshOpts.targetLength *= lenScale;
+			remeshOpts.minLength = remeshOpts.targetLength * 0.1;
+		}
 		const double minHp = 0.5 * mesh.minLatticeLength();
 		const double eps = (remeshOpts.adaptiveEps > 0 && minHp > 1e-30)
 							   ? (1.0 / remeshOpts.adaptiveEps / minHp)
@@ -646,6 +651,12 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		Eigen::VectorXd dn =
 			-precSolver.solve(geom.vertexAreas.cwiseProduct(fweight * dfdvn).eval());
 
+		// mcf-only mode (XTPMS_MCF_ONLY=1): drop the design gradient so the step vector
+		// reduces to the mean-curvature-flow term, i.e. pure area descent.
+		static const bool mcfOnly = std::getenv("XTPMS_MCF_ONLY") != nullptr;
+		if (mcfOnly)
+			dn.setZero();
+
 		// Sanity check: clamp dn to prevent numerical explosion
 		if (dn.hasNaN() || !dn.allFinite()) {
 			std::cerr << "tailorADC abort: NaN/Inf in preconditioned gradient at iter " << iter
@@ -682,6 +693,60 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				if (mcfNorm > 1.0)
 					mcf *= 1.0 / mcfNorm;
 				stepVec[static_cast<std::size_t>(i)] += mcf;
+			}
+		}
+
+		// constrained MCF (XTPMS_MCF_ONLY=1 XTPMS_MCF_VOLUME=1): keep the enclosed
+		// periodic volume at its initial value.  The volume is measured exactly with a
+		// wrapped divergence theorem; the multiplier solves, for a relaxation target,
+		//     dV = s1 + lam s0,   s1 = sum_i (v_i . n_i) a_i,  s0 = sum_i a_i.
+		static const bool mcfVolume = std::getenv("XTPMS_MCF_VOLUME") != nullptr;
+		double mcfLambda = 0.0;
+		double mcfVol = 0.0, mcfVolDrift = 0.0;
+		if (mcfOnly && mcfVolume) {
+			double s1 = 0.0, s0 = 0.0;
+			for (int i = 0; i < nv; ++i) {
+				const std::size_t k = static_cast<std::size_t>(i);
+				Eigen::Vector3d nrm = geom.vertexNormals[k];
+				const double nlen = nrm.norm();
+				if (nlen < 1e-14)
+					continue;
+				nrm /= nlen;
+				const double a = geom.vertexAreas[k];
+				s1 += stepVec[k].dot(nrm) * a;
+				s0 += a;
+			}
+			// wrapped volume of the current mesh
+			double vol = 0.0;
+			for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+				int fidx[3];
+				getFaceVertexIdx(mesh, *fit, fidx);
+				Eigen::Vector3d p0 = toEig(mesh.point(VH(fidx[0])));
+				Eigen::Vector3d b = toEig(mesh.wrapVector(mesh.point(VH(fidx[1])) - mesh.point(VH(fidx[0]))));
+				Eigen::Vector3d c = toEig(mesh.wrapVector(mesh.point(VH(fidx[2])) - mesh.point(VH(fidx[0]))));
+				vol += p0.dot(b.cross(c)) / 6.0;
+			}
+			static double volTarget = std::numeric_limits<double>::quiet_NaN();
+			static double volBranch = 0.0;
+			if (std::isnan(volTarget)) {
+				volTarget = vol;
+				volBranch = vol;
+			}
+			mcfVol = vol;
+			mcfVolDrift = vol - volTarget;
+			// proportional controller: remove the drift over ~20 iterations
+			const double relax = 0.05 * mcfVolDrift / std::max(opts.maxStep, 1e-6);
+			if (s0 > 1e-14)
+				mcfLambda = (-relax - s1) / s0;
+			if (const char *biasEnv = std::getenv("XTPMS_MCF_LAMBDA"))
+				mcfLambda += std::atof(biasEnv);
+			for (int i = 0; i < nv; ++i) {
+				const std::size_t k = static_cast<std::size_t>(i);
+				Eigen::Vector3d nrm = geom.vertexNormals[k];
+				const double nlen = nrm.norm();
+				if (nlen < 1e-14)
+					continue;
+				stepVec[k] += mcfLambda * (nrm / nlen);
 			}
 		}
 
@@ -739,6 +804,8 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 					mesh.set_point(vh, toOM(p));
 				}
 				// Evaluate objective
+				if (mcfOnly)
+					break; // mcf-only: accept this step, the objective is not the driver
 				auto trialGeom = computeVertexGeometry(mesh);
 				Eigen::MatrixX3d trialU;
 				Eigen::Matrix3d trialKA = solveAsymptoticConductivity(mesh, trialGeom, trialU);
@@ -787,10 +854,13 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		std::cout << "iter=" << iter << " obj=" << obj.value << " step=" << step
 				  << " kA_trace=" << kA.trace() << " nv=" << nv << " nf=" << nf << " χ=" << chi
 				  << " g=" << genus << " maxDisp=" << maxDisp << " maxDn=" << maxDn
-				  << " maxMcf=" << maxMcf << "\n";
+				  << " maxMcf=" << maxMcf;
+		if (mcfOnly && mcfVolume)
+			std::cout << " mcfLam=" << mcfLambda << " V=" << mcfVol << " dV=" << mcfVolDrift;
+		std::cout << "\n";
 
 		// [12] convergence
-		if (conv(obj.value, step)) {
+		if (!mcfOnly && conv(obj.value, step)) {
 			std::cout << "tailorADC converged at iter " << iter << "\n";
 			break;
 		}

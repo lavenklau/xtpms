@@ -22,6 +22,9 @@ struct RemeshOptions {
 	// Empty → current directory.
 	std::string failureDumpDir;
 	double maxEuclideanEdgeFracOfMinPeriod{0.3};
+	// Multiplier on the auto-estimated target length (1 = default). Used to run
+	// the same problem at a uniformly coarser/finer resolution for h-convergence.
+	double targetLengthScale{1.0};
 };
 
 // Generate recommended remesh parameters based on the period size

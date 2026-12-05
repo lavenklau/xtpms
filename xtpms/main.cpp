@@ -612,6 +612,7 @@ int cmdOptimize(xtpms::PeriodicTriMesh& mesh,
 				double mcfWeight,
 				double precondStrength,
 				double adaptiveEps,
+				double remeshScale,
 				bool enableSurgery,
 				int surgeryStart,
 				int surgeryInterval,
@@ -654,6 +655,7 @@ int cmdOptimize(xtpms::PeriodicTriMesh& mesh,
 	opts.preconditionStrength = precondStrength;
 	opts.enableRemesh = true;
 	opts.remeshOpts.adaptiveEps = adaptiveEps;
+	opts.remeshOpts.targetLengthScale = remeshScale;
 	opts.enableSurgery = enableSurgery;
 	opts.surgeryStartIter = surgeryStart;
 	opts.surgeryInterval = surgeryInterval;
@@ -1059,7 +1061,7 @@ int main(int argc, char** argv) {
 	double o_step = 10.0, o_mcf = 0.1, o_prec = 1.0;
 	bool o_nosurg = false, o_nosplit = false, o_logSurgery = false;
 	int o_surgStart = 0, o_surgInt = 4, o_nfLimit = 100000, o_logH = 0;
-	double o_surgTol = 25.0, o_ctol = 1e-4, o_aeps = 1.0;
+	double o_surgTol = 25.0, o_ctol = 1e-4, o_aeps = 1.0, o_rscale = 1.0;
 	int o_seedRes = 20, o_seedKmax = 2;
 	double o_seedDecay = 2.0;
 	cmdO->add_option("--objective",
@@ -1088,6 +1090,9 @@ int main(int argc, char** argv) {
 						"Laplace weight c in G=A-cL (larger=smoother; clamped to [0,20])")
 			->default_val(1.0);
 		cmd->add_option("--adaptive-eps", o_aeps, "Curvature-adaptive remesh")->default_val(1.0);
+		cmd->add_option("--remesh-scale", o_rscale,
+						"Multiplier on the auto remesh target edge length (<1 finer, >1 coarser)")
+			->default_val(1.0);
 		cmd->add_flag("--no-surgery", o_nosurg, "Disable singularity surgery");
 		cmd->add_option("--surgery-start", o_surgStart, "First iter eligible for surgery")
 			->default_val(0);
@@ -1190,6 +1195,7 @@ int main(int argc, char** argv) {
 						   o_mcf,
 						   o_prec,
 						   o_aeps,
+						   o_rscale,
 						   !o_nosurg,
 						   o_surgStart,
 						   o_surgInt,

@@ -158,6 +158,9 @@ public:
 
 	// Periodic boundary merging: edge matching + split alignment + vertex welding, turning a
 	// topologically non-periodic mesh into a truly periodic mesh.
+	// One excision pass with exactly the given threshold (no retry, no guard).
+	bool surgeryImpl(const SurgeryOptions& opts);
+
 	void mergePeriodBoundary(const MergeBoundaryOptions& options = MergeBoundaryOptions{});
 
 	// Wrap vertices into the fundamental domain \(A[0,1)^3\) (orthogonal: \([0, 2\cdot\mathrm{hp})\)).
@@ -197,6 +200,9 @@ public:
 
 	// Topological surgery: detect neck singularities (high curvature), remove surrounding faces,
 	// fill holes, and remove islands. Returns true if surgery was performed.
+	// Surgery with a guard: if the excision leaves a piece that no longer percolates
+	// through the cell (a compact blob, i.e. the network was cut apart), the mesh is
+	// restored and the singularity threshold is raised before retrying.
 	bool surgery(const SurgeryOptions& opts = SurgeryOptions{});
 
 	// After periodShift, edge length is the minimum-image (periodically wrapped) length.

@@ -2695,7 +2695,64 @@ static int fillSurgeryHoles(PeriodicTriMesh& mesh, const std::string& postFillPr
 // surgery
 // ──────────────────────────────────────────────────────────────────────────
 
+namespace {
+// A surface that is a valid periodic heat conductor must reach both faces of the cell
+// along every axis.  After a bad excision the remaining piece can be a compact blob
+// floating inside the cell: its extent collapses and the conductivity goes to zero.
+bool spansCell(const PeriodicTriMesh &mesh) {
+	Eigen::Vector3d lo = Eigen::Vector3d::Constant(1e30), hi = Eigen::Vector3d::Constant(-1e30);
+	for (auto vh : mesh.vertices()) {
+		const auto &p = mesh.point(vh);
+		for (int a = 0; a < 3; ++a) {
+			lo[a] = std::min(lo[a], static_cast<double>(p[a]));
+			hi[a] = std::max(hi[a], static_cast<double>(p[a]));
+		}
+	}
+	const Eigen::Vector3d half = toEig(mesh.halfPeriod());
+	for (int a = 0; a < 3; ++a)
+		if (hi[a] - lo[a] < 1.6 * half[a])   // < 0.8 of the period
+			return false;
+	return true;
+}
+} // namespace
+
+namespace {
+// Genus of a closed surface (a periodic mesh is closed: the seams are wrapped edges).
+int genusOf(const PeriodicTriMesh &mesh) {
+	const int chi = static_cast<int>(mesh.n_vertices()) - static_cast<int>(mesh.n_edges()) +
+					static_cast<int>(mesh.n_faces());
+	return (2 - chi) / 2;
+}
+} // namespace
+
 bool PeriodicTriMesh::surgery(const SurgeryOptions& opts) {
+	PeriodicTriMesh backup = *this;
+	const int gBefore = genusOf(backup);
+	double tol = opts.singularityTol;
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		SurgeryOptions o = opts;
+		o.singularityTol = tol;
+		if (surgeryImpl(o)) {
+			// One pass may only remove a single handle.  A pass that takes the genus all the
+			// way down (e.g. g=3 -> g=0 in one go) has cut the network apart, which is never
+			// a local singularity excision.
+			const int gAfter = genusOf(*this);
+			if (spansCell(*this) && gAfter >= gBefore - 1)
+				return true;
+			if (gAfter < gBefore - 1)
+				std::cerr << "[surgery] rejected: genus " << gBefore << " -> " << gAfter
+						  << " in one pass; raising threshold to " << (tol * 1.6) << "\n";
+			std::cerr << "[surgery] rejected: the remaining surface no longer spans the cell "
+					  << "(network cut apart); raising threshold to " << (tol * 1.6) << "\n";
+		}
+		*this = backup;
+		tol *= 1.6;
+	}
+	std::cerr << "[surgery] giving up after 4 attempts; mesh restored\n";
+	return false;
+}
+
+bool PeriodicTriMesh::surgeryImpl(const SurgeryOptions& opts) {
 	this->request_vertex_status();
 	this->request_edge_status();
 	this->request_halfedge_status();

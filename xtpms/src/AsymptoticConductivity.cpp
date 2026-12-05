@@ -1,4 +1,5 @@
 #include "AsymptoticConductivity.h"
+#include "SymmetryPatch.h"
 
 #include <Eigen/SparseCholesky>
 #include <algorithm>
@@ -440,6 +441,10 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		return "";
 	};
 
+	// 1/8 symmetry: the octant is the state, the cell is rebuilt from it every iteration.
+	SymmetryPatch sym;
+	sym.enabled = opts.symmetryOrtho;
+
 	// Save the mesh from the best iteration; can roll back to it if mesh degenerates late in
 	// optimization
 	PeriodicTriMesh bestMesh;
@@ -517,7 +522,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			}
 		}
 
-		// [2] remesh
+		// [1.5] symmetry: cut the octant and rebuild the cell from it (after remesh, below)
 		if (opts.enableRemesh) {
 			PeriodicTriMesh beforeRemesh = mesh;
 			RemeshOptions remeshOptsIter = remeshOpts;
@@ -562,6 +567,10 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 					mesh.garbage_collection();
 			}
 		}
+
+		// [2.4] symmetry: cut the octant and rebuild the cell from it
+		if (sym.enabled)
+			sym.rebuild(mesh);
 
 		// [2.5] sanity check after surgery/remesh
 		// At iter=0, do not check nf upper limit; accept high-density initial seed
@@ -749,6 +758,10 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				stepVec[k] += mcfLambda * (nrm / nlen);
 			}
 		}
+
+		// [10.5] symmetry: aggregate the step onto the octant, expand it back
+		if (sym.enabled)
+			sym.project(stepVec);
 
 		// maximal unflip step
 		double tbar = conv.estimateNextStep(opts.maxStep);

@@ -128,6 +128,11 @@ struct TailorADCOptions {
 	int logMeanCurvatureInterval{0};
 	// Dump before-surgery mesh (befsur_<iter>.obj) to outputDir; off by default.
 	bool logSurgery{false};
+
+	// Restrict the optimization to the 1/8 fundamental octant of the cell (three mirror
+	// planes through its centre).  Each iteration cuts the octant out, rebuilds the cell
+	// by mirroring it, and aggregates the step back onto the octant.
+	bool symmetryOrtho{false};
 };
 
 // ADC shape optimization main loop

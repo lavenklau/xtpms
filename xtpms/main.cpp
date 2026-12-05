@@ -622,7 +622,8 @@ int cmdOptimize(xtpms::PeriodicTriMesh& mesh,
 				bool noSplit,
 				int logMeanCurvatureInterval,
 				bool logSurgery,
-				bool symmetryOrtho) {
+				bool symmetryOrtho,
+				xtpms::OrthoSymmetryMode symmetryMode = xtpms::OrthoSymmetryMode::Eighth) {
 	std::cout << "Seed: nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces() << "\n";
 	std::cout << "Output dir: " << outputDir << "\n";
 
@@ -667,6 +668,7 @@ int cmdOptimize(xtpms::PeriodicTriMesh& mesh,
 	opts.logMeanCurvatureInterval = logMeanCurvatureInterval;
 	opts.logSurgery = logSurgery;
 	opts.symmetryOrtho = symmetryOrtho;
+	opts.symmetryMode = symmetryMode;
 	opts.customObjective = [&exprObj](const Eigen::Matrix3d& kA) {
 		exprObj.setKA(kA);
 		xtpms::ADCObjective obj;
@@ -1112,7 +1114,7 @@ int main(int argc, char** argv) {
 		cmd->add_flag(
 			"--log-surgery", o_logSurgery, "Dump before-surgery mesh (befsur_*.obj) to output-dir");
 		cmd->add_option("--symmetry", o_sym,
-						"Restrict the run to the 1/8 fundamental octant: none|ortho")
+						"Fundamental domain: none|ortho|1/8|cubic|oh|1/48")
 				->default_val("none");
 	}
 	// Random-seed controls (used when generate omits -i)
@@ -1211,7 +1213,11 @@ int main(int argc, char** argv) {
 						   o_nosplit,
 						   o_logH,
 						   o_logSurgery,
-						   o_sym == "ortho" || o_sym == "1/8");
+						   o_sym == "ortho" || o_sym == "1/8" || o_sym == "cubic" ||
+							   o_sym == "oh" || o_sym == "1/48",
+						   (o_sym == "cubic" || o_sym == "oh" || o_sym == "1/48")
+							   ? xtpms::OrthoSymmetryMode::Cubic48
+							   : xtpms::OrthoSymmetryMode::Eighth);
 	}
 	if (cmdS->parsed())
 		return cmdSample(

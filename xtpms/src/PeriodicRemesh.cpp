@@ -19,6 +19,57 @@ using EH = PeriodicTriMesh::EdgeHandle;
 using HH = PeriodicTriMesh::HalfedgeHandle;
 using FH = PeriodicTriMesh::FaceHandle;
 
+constexpr SymPlaneLock kLockCx = 0x01, kLockCy = 0x02, kLockCz = 0x04;
+constexpr SymPlaneLock kLockPx = 0x08, kLockPy = 0x10, kLockPz = 0x20;
+constexpr SymPlaneLock kLockXY = 0x40, kLockYZ = 0x80;
+
+Eigen::Vector3d cellCenter(const PeriodicTriMesh& m) {
+	return toEig(m.halfPeriod()); // orthogonal: half-period == centre when origin at 0
+}
+
+Eigen::Vector3d cellPeriod(const PeriodicTriMesh& m) {
+	const auto hp = toEig(m.halfPeriod());
+	return 2.0 * hp;
+}
+
+SymPlaneLock tagVertPlanes(const Eigen::Vector3d& p, const Eigen::Vector3d& c,
+						   const Eigen::Vector3d& period, double eps, bool cubic) {
+	SymPlaneLock L = 0;
+	for (int a = 0; a < 3; ++a) {
+		if (std::abs(p[a] - c[a]) <= eps)
+			L = static_cast<SymPlaneLock>(L | (kLockCx << a));
+		if (std::abs(p[a]) <= eps || std::abs(p[a] - period[a]) <= eps)
+			L = static_cast<SymPlaneLock>(L | (kLockPx << a));
+	}
+	if (cubic) {
+		if (std::abs(p[0] - p[1]) <= eps)
+			L = static_cast<SymPlaneLock>(L | kLockXY);
+		if (std::abs(p[1] - p[2]) <= eps)
+			L = static_cast<SymPlaneLock>(L | kLockYZ);
+	}
+	return L;
+}
+
+void projectVertPlanes(Eigen::Vector3d& p, SymPlaneLock L, const Eigen::Vector3d& c,
+					   const Eigen::Vector3d& period) {
+	for (int a = 0; a < 3; ++a) {
+		if (L & (kLockCx << a))
+			p[a] = c[a];
+		if (L & (kLockPx << a))
+			p[a] = (std::abs(p[a] - period[a]) <= std::abs(p[a])) ? period[a] : 0.0;
+	}
+	if (L & kLockXY) {
+		const double m = 0.5 * (p[0] + p[1]);
+		p[0] = m;
+		p[1] = m;
+	}
+	if (L & kLockYZ) {
+		const double m = 0.5 * (p[1] + p[2]);
+		p[1] = m;
+		p[2] = m;
+	}
+}
+
 // makePeriod, toEig, toOM are now in VertexGeometry.h/cpp
 
 // Periodic edge length
@@ -268,6 +319,159 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 			mesh.saveUnitCell(opts.debugOutputDir + "/remesh_" + tag + ".obj");
 	};
 
+	RemeshOptions remeshCfg = opts;
+	applyRemeshSymmetryFlags(remeshCfg);
+	const bool lockPlanes = remeshCfg.lockOrthoSymPlanes;
+	const bool cubic = remeshCfg.orthoSymMode != 0;
+	const Eigen::Vector3d c = cellCenter(mesh);
+	const Eigen::Vector3d period = cellPeriod(mesh);
+	OpenMesh::VPropHandleT<SymPlaneLock> lockProp;
+	int nLocked = 0;
+	if (lockPlanes) {
+		mesh.add_property(lockProp, "v:symPlaneLock");
+		for (auto vi = mesh.vertices_begin(); vi != mesh.vertices_end(); ++vi) {
+			const SymPlaneLock L =
+				tagVertPlanes(toEig(mesh.point(*vi)), c, period, opts.symPlaneTagEps, cubic);
+			mesh.property(lockProp, *vi) = L;
+			if (L)
+				++nLocked;
+		}
+		std::cerr << "[remesh] sym-plane lock: tagged " << nLocked << "/" << mesh.n_vertices()
+				  << " verts (mode=" << remeshCfg.orthoSymMode << " eps=" << opts.symPlaneTagEps
+				  << ")\n";
+	}
+	auto getLock = [&](VH vh) -> SymPlaneLock {
+		if (!lockPlanes || !vh.is_valid() || mesh.status(vh).deleted())
+			return 0;
+		return mesh.property(lockProp, vh);
+	};
+	auto setLock = [&](VH vh, SymPlaneLock L) {
+		if (!lockPlanes || !vh.is_valid())
+			return;
+		mesh.property(lockProp, vh) = L;
+	};
+	auto projectVH = [&](VH vh) {
+		if (!lockPlanes || !vh.is_valid() || mesh.status(vh).deleted())
+			return;
+		const SymPlaneLock L = mesh.property(lockProp, vh);
+		if (!L)
+			return;
+		Eigen::Vector3d p = toEig(mesh.point(vh));
+		projectVertPlanes(p, L, c, period);
+		mesh.set_point(vh, toOM(p));
+	};
+	auto projectAllLocked = [&]() {
+		if (!lockPlanes)
+			return;
+		for (auto vi = mesh.vertices_begin(); vi != mesh.vertices_end(); ++vi)
+			projectVH(*vi);
+	};
+	// Periodic short segment a→a+wrap(b−a) strictly straddles centre mirror `ax`?
+	auto edgeCrossesAxis = [&](VH va, VH vb, int ax) -> bool {
+		const Eigen::Vector3d a = toEig(mesh.point(va));
+		const Eigen::Vector3d b = toEig(mesh.point(vb));
+		const Eigen::Vector3d bw = a + toEig(mesh.wrapVector(toOM(b) - toOM(a)));
+		const double da = a[ax] - c[ax], db = bw[ax] - c[ax];
+		if (std::abs(da) <= opts.symPlaneTagEps || std::abs(db) <= opts.symPlaneTagEps)
+			return false;
+		return da * db < 0.0;
+	};
+	auto edgeCrossesDiag = [&](VH va, VH vb, int pl) -> bool {
+		if (!cubic)
+			return false;
+		const Eigen::Vector3d a = toEig(mesh.point(va));
+		const Eigen::Vector3d b = toEig(mesh.point(vb));
+		const Eigen::Vector3d bw = a + toEig(mesh.wrapVector(toOM(b) - toOM(a)));
+		const double da = (pl == 0) ? (a[1] - a[0]) : (a[2] - a[1]);
+		const double db = (pl == 0) ? (bw[1] - bw[0]) : (bw[2] - bw[1]);
+		if (std::abs(da) <= opts.symPlaneTagEps || std::abs(db) <= opts.symPlaneTagEps)
+			return false;
+		return da * db < 0.0;
+	};
+	auto edgeWouldCross = [&](VH va, VH vb) -> bool {
+		if (!lockPlanes)
+			return false;
+		for (int ax = 0; ax < 3; ++ax)
+			if (edgeCrossesAxis(va, vb, ax))
+				return true;
+		for (int pl = 0; pl < 2; ++pl)
+			if (edgeCrossesDiag(va, vb, pl))
+				return true;
+		return false;
+	};
+	// Split any remaining periodic mirror-straddlers and lock the cut vertex.
+	auto splitCrossingEdges = [&]() {
+		if (!lockPlanes)
+			return;
+		std::vector<EH> bad;
+		for (auto e = mesh.edges_begin(); e != mesh.edges_end(); ++e) {
+			HH he = mesh.halfedge_handle(*e, 0);
+			if (edgeWouldCross(mesh.from_vertex_handle(he), mesh.to_vertex_handle(he)))
+				bad.push_back(*e);
+		}
+		for (EH eh : bad) {
+			if (!eh.is_valid() || mesh.status(eh).deleted())
+				continue;
+			HH he = mesh.halfedge_handle(eh, 0);
+			VH va = mesh.from_vertex_handle(he);
+			VH vb = mesh.to_vertex_handle(he);
+			const Eigen::Vector3d a = toEig(mesh.point(va));
+			const Eigen::Vector3d b = toEig(mesh.point(vb));
+			const Eigen::Vector3d bw = a + toEig(mesh.wrapVector(toOM(b) - toOM(a)));
+			SymPlaneLock Lnew = 0;
+			Eigen::Vector3d q = a;
+			double bestT = 0.5;
+			bool found = false;
+			for (int ax = 0; ax < 3; ++ax) {
+				const double da = a[ax] - c[ax], db = bw[ax] - c[ax];
+				if (!(da * db < 0.0))
+					continue;
+				const double t = da / (da - db);
+				if (!found || std::abs(t - 0.5) < std::abs(bestT - 0.5)) {
+					bestT = t;
+					q = a + t * (bw - a);
+					q[ax] = c[ax];
+					Lnew = static_cast<SymPlaneLock>(kLockCx << ax);
+					found = true;
+				}
+			}
+			// Diagonals: do not insert split verts here — Oh diagonal SH + in-plane lock on
+			// tagged x=y / y=z verts is enough; splitting diagonals in the full cell broke
+			// Cubic48 rebuild (bnd≫0). Axis mirrors alone must stay crossing-free.
+			if (!found)
+				continue;
+			projectVertPlanes(q, Lnew, c, period);
+			VH nv = mesh.split(eh, toOM(q));
+			setLock(nv, Lnew);
+			projectVH(nv);
+		}
+		mesh.garbage_collection();
+		projectAllLocked();
+	};
+	// Tangential smooth update: zero the components normal to locked planes.
+	auto restrictUpdate = [&](VH vh, Vec3d& d) {
+		if (!lockPlanes)
+			return;
+		const SymPlaneLock L = getLock(vh);
+		if (!L)
+			return;
+		for (int a = 0; a < 3; ++a) {
+			if (L & static_cast<SymPlaneLock>((kLockCx << a) | (kLockPx << a)))
+				d[a] = 0;
+		}
+		// Diagonals: kill the differential across the plane (keep motion in-plane).
+		if (L & kLockXY) {
+			const double t = 0.5 * (d[0] + d[1]);
+			d[0] = t;
+			d[1] = t;
+		}
+		if (L & kLockYZ) {
+			const double t = 0.5 * (d[1] + d[2]);
+			d[1] = t;
+			d[2] = t;
+		}
+	};
+
 	dbgSave("0_input");
 
 	for (int outer = 0; outer < opts.outerIter; ++outer) {
@@ -288,10 +492,26 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 				if (!eh.is_valid() || mesh.status(eh).deleted())
 					continue;
 				HH he = mesh.halfedge_handle(eh, 0);
+				VH v0 = mesh.from_vertex_handle(he);
+				VH v1 = mesh.to_vertex_handle(he);
+				const SymPlaneLock L0 = getLock(v0), L1 = getLock(v1);
 				Vec3d mid = periodMidpoint(mesh, he);
-				mesh.split(eh, mid);
+				if (lockPlanes) {
+					Eigen::Vector3d pm = toEig(mid);
+					// Inherit shared plane locks so the new vert stays on the seam.
+					const SymPlaneLock Lnew = static_cast<SymPlaneLock>(L0 & L1);
+					projectVertPlanes(pm, Lnew, c, period);
+					mid = toOM(pm);
+					VH nv = mesh.split(eh, mid);
+					setLock(nv, Lnew);
+					projectVH(nv);
+				} else {
+					mesh.split(eh, mid);
+				}
 			}
 			mesh.garbage_collection();
+			projectAllLocked();
+			splitCrossingEdges();
 			if (!checkAfter(beforeSplit, outerTag + "_split"))
 				return false;
 			dbgSave("1_after_split");
@@ -316,15 +536,23 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 				HH he = mesh.halfedge_handle(eh, 0);
 				if (!mesh.is_collapse_ok(he))
 					continue;
+				VH vTo = mesh.to_vertex_handle(he);
+				VH vFrom = mesh.from_vertex_handle(he);
+				const SymPlaneLock Lkeep = static_cast<SymPlaneLock>(getLock(vTo) | getLock(vFrom));
 				Vec3d mid = periodMidpoint(mesh, he);
+				if (lockPlanes) {
+					Eigen::Vector3d pm = toEig(mid);
+					projectVertPlanes(pm, Lkeep, c, period);
+					mid = toOM(pm);
+				}
 				double heLen = periodEdgeLength(mesh, eh);
 				// Aligned with minsurf: collapse should not produce neighbor edges longer than lmax
 				// The merged vertex inherits both endpoints' 1-rings, so both are measured from
 				// mid. If the longest one exceeds lmax, and the current edge is not extremely
 				// short (> 5% minLen), skip
 				{
-					VH vKeep = mesh.to_vertex_handle(he);
-					VH vRemove = mesh.from_vertex_handle(he);
+					VH vKeep = vTo;
+					VH vRemove = vFrom;
 					double rmax = 0;
 					const VH ends[2] = {vKeep, vRemove};
 					for (int s = 0; s < 2; ++s) {
@@ -342,12 +570,15 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 				}
 				if (!shouldCollapse(mesh, he, mid))
 					continue;
-				VH vTo = mesh.to_vertex_handle(he);
 				mesh.collapse(he);
 				mesh.set_point(vTo, mid);
+				setLock(vTo, Lkeep);
+				projectVH(vTo);
 				++collapsed;
 			}
 			mesh.garbage_collection();
+			projectAllLocked();
+			splitCrossingEdges();
 			if (!checkAfter(beforeCollapse, outerTag + "_collapse"))
 				return false;
 			dbgSave("2_after_collapse");
@@ -378,6 +609,11 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 						continue;
 					HH h0 = mesh.halfedge_handle(eh, 0);
 					HH h1 = mesh.halfedge_handle(eh, 1);
+					// Skip flips that would introduce a periodic mirror-straddling edge.
+					VH vOpp0 = mesh.to_vertex_handle(mesh.next_halfedge_handle(h0));
+					VH vOpp1 = mesh.to_vertex_handle(mesh.next_halfedge_handle(h1));
+					if (edgeWouldCross(vOpp0, vOpp1))
+						continue;
 					int nb[4] = {mesh.edge_handle(mesh.next_halfedge_handle(h0)).idx(),
 								 mesh.edge_handle(mesh.prev_halfedge_handle(h0)).idx(),
 								 mesh.edge_handle(mesh.next_halfedge_handle(h1)).idx(),
@@ -445,17 +681,27 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 					Vec3d n = vertexNormal(mesh, vh);
 					updateDir -=
 						n * static_cast<DefaultTriMesh::Scalar>(static_cast<double>(updateDir | n));
-					newPos[static_cast<std::size_t>(vh.idx())] = pv + updateDir * 0.5;
+					restrictUpdate(vh, updateDir);
+					Vec3d np = pv + updateDir * 0.5;
+					if (lockPlanes) {
+						Eigen::Vector3d ep = toEig(np);
+						projectVertPlanes(ep, getLock(vh), c, period);
+						np = toOM(ep);
+					}
+					newPos[static_cast<std::size_t>(vh.idx())] = np;
 				}
 			}
 			for (auto vi = mesh.vertices_begin(); vi != mesh.vertices_end(); ++vi) {
 				mesh.set_point(*vi, newPos[static_cast<std::size_t>((*vi).idx())]);
 			}
+			projectAllLocked();
+			splitCrossingEdges();
 			if (!checkAfter(beforeSmooth, outerTag + "_smooth" + std::to_string(inner)))
 				return false;
 			dbgSave("4_smooth" + std::to_string(inner));
 			PeriodicTriMesh beforeInnerFlip = mesh;
 			flipDelaunay();
+			splitCrossingEdges();
 			if (!checkAfter(beforeInnerFlip, outerTag + "_flip" + std::to_string(inner)))
 				return false;
 			dbgSave("5_flip" + std::to_string(inner));
@@ -501,8 +747,17 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 			std::cerr << "[remesh] deg3 removal: collapsed=" << collapsed << " skipped=" << skipped
 					  << " (non-manifold neighbors)\n";
 		mesh.garbage_collection();
+		projectAllLocked();
 		if (!checkAfter(beforeDeg3, "remesh_deg3"))
 			return false;
+	}
+
+	if (lockPlanes) {
+		projectAllLocked();
+		const int cross =
+			countOrthoMirrorCrossEdges(mesh, remeshCfg.orthoSymMode, opts.symPlaneTagEps);
+		std::cerr << "[remesh] after sym-plane lock: mirrorCrossEdges=" << cross << "\n";
+		mesh.remove_property(lockProp);
 	}
 
 	// Sanity check
@@ -513,6 +768,42 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts) {
 	if (bndEdges > 0)
 		std::cerr << "WARNING: delaunayRemesh produced " << bndEdges << " boundary edges\n";
 	return true;
+}
+
+int countOrthoMirrorCrossEdges(const PeriodicTriMesh& mesh, int orthoSymMode, double planeEps) {
+	// Count edges whose *periodic* image (a → a+wrap(b−a)) strictly straddles a centre
+	// mirror (or Oh diagonal). Endpoint-on-plane (side 0) does not count. Using raw
+	// Euclidean endpoints without wrap falsely counts 0↔L seams as centre crossings.
+	const Eigen::Vector3d c = toEig(mesh.halfPeriod());
+	const bool cubic = orthoSymMode != 0;
+	auto sideVal = [&](double d) {
+		if (std::abs(d) <= planeEps)
+			return 0;
+		return d > 0.0 ? 1 : -1;
+	};
+	int cross = 0;
+	for (auto eh : mesh.edges()) {
+		HH he = mesh.halfedge_handle(eh, 0);
+		const Eigen::Vector3d a = toEig(mesh.point(mesh.from_vertex_handle(he)));
+		const Eigen::Vector3d b = toEig(mesh.point(mesh.to_vertex_handle(he)));
+		const Eigen::Vector3d bw = a + toEig(mesh.wrapVector(toOM(b) - toOM(a)));
+		bool hit = false;
+		for (int ax = 0; ax < 3; ++ax) {
+			if (sideVal(a[ax] - c[ax]) * sideVal(bw[ax] - c[ax]) < 0)
+				hit = true;
+		}
+		if (cubic) {
+			for (int pl = 0; pl < 2; ++pl) {
+				const double da = (pl == 0) ? (a[1] - a[0]) : (a[2] - a[1]);
+				const double db = (pl == 0) ? (bw[1] - bw[0]) : (bw[2] - bw[1]);
+				if (sideVal(da) * sideVal(db) < 0)
+					hit = true;
+			}
+		}
+		if (hit)
+			++cross;
+	}
+	return cross;
 }
 
 int makeIntrinsicDelaunay(PeriodicTriMesh& mesh) {

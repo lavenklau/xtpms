@@ -473,6 +473,12 @@ PeriodicTriMesh::Vec3d PeriodicTriMesh::wrapPoint(const Vec3d& p) const {
 			double pi = static_cast<double>(p[i]);
 			if (pi < -kEps || pi > period + kEps)
 				pi -= period * std::floor(pi / period);
+			// Exact boundary only: float round-trip of 0/L can land at -ulps / L+ulps.
+			// Do not snap interior points; do not map L→0 (mergePeriodBoundary needs both).
+			if (pi < 0.0 && pi >= -kEps)
+				pi = 0.0;
+			else if (pi > period && pi <= period + kEps)
+				pi = period;
 			out[i] = static_cast<DefaultTriMesh::Scalar>(pi);
 		}
 		return out;
@@ -843,14 +849,25 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 		}
 	}
 
-	// Rebuild face list, skipping degenerate triangles
+	// Rebuild face list, skipping degenerate / duplicate triangles (after L→0 weld,
+	// opposite period copies can collapse to the same indexed triangle).
 	std::vector<std::array<int, 3>> newFaces;
 	newFaces.reserve(nf);
+	std::unordered_set<std::uint64_t> faceKeys;
+	auto packFace = [](int a, int b, int c) -> std::uint64_t {
+		int v[3] = {a, b, c};
+		std::sort(v, v + 3);
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(v[0])) << 42) |
+			   (static_cast<std::uint64_t>(static_cast<std::uint32_t>(v[1])) << 21) |
+			   static_cast<std::uint64_t>(static_cast<std::uint32_t>(v[2]));
+	};
 	for (const auto& f : faces) {
 		int fa = vmap[static_cast<std::size_t>(f[0])];
 		int fb = vmap[static_cast<std::size_t>(f[1])];
 		int fc = vmap[static_cast<std::size_t>(f[2])];
 		if (fa == fb || fb == fc || fa == fc)
+			continue;
+		if (!faceKeys.insert(packFace(fa, fb, fc)).second)
 			continue;
 		newFaces.push_back({fa, fb, fc});
 	}
@@ -1039,13 +1056,30 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 											  static_cast<DefaultTriMesh::Scalar>(pt[2]))));
 	}
 	for (const auto& f : newFaces) {
-		auto fh = mesh.add_face(newVH[static_cast<std::size_t>(f[0])],
-								newVH[static_cast<std::size_t>(f[1])],
-								newVH[static_cast<std::size_t>(f[2])]);
+		VertexHandle v0 = newVH[static_cast<std::size_t>(f[0])];
+		VertexHandle v1 = newVH[static_cast<std::size_t>(f[1])];
+		VertexHandle v2 = newVH[static_cast<std::size_t>(f[2])];
+		auto fh = mesh.add_face(v0, v1, v2);
+		if (!fh.is_valid())
+			fh = mesh.add_face(v0, v2, v1);
 		if (!fh.is_valid()) {
-			mesh.add_face(newVH[static_cast<std::size_t>(f[0])],
-						  newVH[static_cast<std::size_t>(f[2])],
-						  newVH[static_cast<std::size_t>(f[1])]);
+			// Gyroid nodes after L→0 weld: try disk-splitting the highest-valence
+			// corner so the new face can share the other two vertices (and their
+			// boundary edges) with the existing sheet.
+			VertexHandle nv[3] = {v0, v1, v2};
+			int best = 0;
+			int bestVal = static_cast<int>(mesh.valence(nv[0]));
+			for (int k = 1; k < 3; ++k) {
+				const int val = static_cast<int>(mesh.valence(nv[k]));
+				if (val > bestVal) {
+					bestVal = val;
+					best = k;
+				}
+			}
+			nv[best] = mesh.add_vertex(mesh.point(nv[best]));
+			fh = mesh.add_face(nv[0], nv[1], nv[2]);
+			if (!fh.is_valid())
+				mesh.add_face(nv[0], nv[2], nv[1]);
 		}
 	}
 	mesh.garbage_collection();
@@ -1603,6 +1637,9 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 						c[k] = static_cast<DefaultTriMesh::Scalar>((1.0 - t) *
 																	   static_cast<double>(p0[k]) +
 																   t * static_cast<double>(p1[k]));
+					// Algebraic cut is exact; float interpolation of the axis component is not
+					// (e.g. 0.999993 instead of L). Force the split plane coordinate.
+					c[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
 					this->split(eh, c);
 				}
 			}
@@ -1819,6 +1856,7 @@ bool PeriodicTriMesh::saveSplitUnitCellWithSingularity(const std::string& objPat
 																	   static_cast<double>(p0[k]) +
 																   t * static_cast<double>(p1[k]));
 					}
+					c[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
 					const int nvBefore = static_cast<int>(mesh.n_vertices());
 					mesh.split(eh, c);
 					if (static_cast<int>(mesh.n_vertices()) == nvBefore + 1) {
@@ -2742,8 +2780,9 @@ bool PeriodicTriMesh::surgery(const SurgeryOptions& opts) {
 			if (gAfter < gBefore - 1)
 				std::cerr << "[surgery] rejected: genus " << gBefore << " -> " << gAfter
 						  << " in one pass; raising threshold to " << (tol * 1.6) << "\n";
-			std::cerr << "[surgery] rejected: the remaining surface no longer spans the cell "
-					  << "(network cut apart); raising threshold to " << (tol * 1.6) << "\n";
+			else
+				std::cerr << "[surgery] rejected: the remaining surface no longer spans the cell "
+						  << "(network cut apart); raising threshold to " << (tol * 1.6) << "\n";
 		}
 		*this = backup;
 		tol *= 1.6;

@@ -6,11 +6,14 @@
 
 #include "VertexGeometry.h"
 #include "PeriodicRemesh.h"
+#include "SymmetryPatch.h"
 
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -111,6 +114,8 @@ struct TailorADCOptions {
 	double mcfWeight{0.1}; // mean curvature flow (area regularization) weight
 
 	bool enableRemesh{true};
+	int remeshInterval{1}; // remesh every N iterations when enableRemesh is true
+	/// Includes RemeshOptions::symmetry (None / Ortho 1/8 / Cubic Oh/48). Preferred path.
 	RemeshOptions remeshOpts;
 
 	bool enableSurgery{true};
@@ -129,13 +134,36 @@ struct TailorADCOptions {
 	// Dump before-surgery mesh (befsur_<iter>.obj) to outputDir; off by default.
 	bool logSurgery{false};
 
-	// Restrict the optimization to the 1/8 fundamental octant of the cell (three mirror
-	// planes through its centre).  Each iteration cuts the octant out, rebuilds the cell
-	// by mirroring it, and aggregates the step back onto the octant.
+	// Back-compat: if remeshOpts.symmetry is None and symmetryOrtho is true, tailorADC
+	// sets remeshOpts.symmetry from symmetryMode (Ortho / Cubic). Prefer remeshOpts.symmetry.
 	bool symmetryOrtho{false};
+	OrthoSymmetryMode symmetryMode{OrthoSymmetryMode::Eighth};
 };
 
 // ADC shape optimization main loop
 void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts = TailorADCOptions{});
+
+/// MCF + enclosed-volume Lagrange TPMS evolution (no ADC solve).
+struct McfVolumeOptions {
+	int maxIter{200};
+	double maxStep{0.05};
+	double mcfWeight{0.1};
+	double volumeTarget{std::numeric_limits<double>::quiet_NaN()}; // NaN → capture initial
+	double volumeRelax{0.05}; ///< proportional volume drift removal per step
+	double lambdaBias{0.0};
+	double preconditionStrength{1.0};
+	bool enableRemesh{true};
+	int remeshInterval{1};
+	RemeshOptions remeshOpts; // set .symmetry for Ortho / Cubic
+	bool enableSurgery{false};
+	int surgeryInterval{10};
+	int surgeryStartIter{10};
+	SurgeryOptions surgeryOpts;
+	int nfLimit{500000};
+	std::string outputDir;
+	int saveInterval{50};
+};
+
+void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts = McfVolumeOptions{});
 
 } // namespace xtpms

@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <array>
 #include <algorithm>
@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -37,6 +38,18 @@
 namespace {
 
 using Vec3d = xtpms::PeriodicTriMesh::Vec3d;
+
+// Portable env set/clear (_putenv_s is MSVC-only; NSCC Linux needs setenv/unsetenv).
+void xtpmsSetEnv(const char* key, const char* val) {
+#if defined(_WIN32)
+	_putenv_s(key, val ? val : "");
+#else
+	if (val && val[0] != '\0')
+		setenv(key, val, 1);
+	else
+		unsetenv(key);
+#endif
+}
 
 void meshBBox(const xtpms::DefaultTriMesh& mesh, Vec3d& outMin, Vec3d& outMax) {
 	auto it = mesh.vertices_begin();
@@ -1242,9 +1255,9 @@ TEST(SymmetryPatch, AxisCylindersFlowTowardSchwarzP) {
 
 	// AAC is the conductivity objective (apac = trace(kA)/3).  Do not switch the step
 	// over to mean-curvature flow.
-	_putenv_s("XTPMS_MCF_ONLY", "");
-	_putenv_s("XTPMS_MCF_VOLUME", "");
-	_putenv_s("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
 
 	xtpms::TailorADCOptions opts;
 	opts.objectiveType = "apac";
@@ -1350,9 +1363,9 @@ TEST(SymmetryPatch, Cubic48AxisCylindersFlowTowardSchwarzP) {
 	}
 	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
 
-	_putenv_s("XTPMS_MCF_ONLY", "");
-	_putenv_s("XTPMS_MCF_VOLUME", "");
-	_putenv_s("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
 
 	xtpms::TailorADCOptions opts;
 	opts.objectiveType = "apac";
@@ -1420,10 +1433,10 @@ TEST(SymmetryPatch, Cubic48AxisCylindersFlowTowardSchwarzP) {
 TEST(SymmetryPatch, SymmetryAacGapDiagnosis) {
 	const Vec3d hp(0.5, 0.5, 0.5);
 	const int res = 24;
-	_putenv_s("XTPMS_MCF_ONLY", "");
-	_putenv_s("XTPMS_MCF_VOLUME", "");
-	_putenv_s("XTPMS_MCF_VOL_TARGET", "");
-	_putenv_s("XTPMS_NO_SYM_PLANE_LOCK", "");
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_NO_SYM_PLANE_LOCK", "");
 
 	auto seed0 = makeClosedAxisCylinders(hp, 0.34, res);
 	ASSERT_EQ(countBoundaryEdges(seed0), 0);
@@ -2014,11 +2027,11 @@ TEST(SymmetryPatch, DiagnoseFineRemeshRollback) {
 TEST(SymmetryPatch, FineMesh0011Rerun) {
 	const Vec3d hp(0.5, 0.5, 0.5);
 	const int res = 24;
-	_putenv_s("XTPMS_MCF_ONLY", "");
-	_putenv_s("XTPMS_MCF_VOLUME", "");
-	_putenv_s("XTPMS_MCF_VOL_TARGET", "");
-	_putenv_s("XTPMS_NO_SYM_PLANE_LOCK", "");
-	_putenv_s("XTPMS_LOG_PLANE_DRIFT", "1");
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_NO_SYM_PLANE_LOCK", "");
+	xtpmsSetEnv("XTPMS_LOG_PLANE_DRIFT", "1");
 
 	auto seed = makeClosedAxisCylinders(hp, 0.34, res);
 	ASSERT_EQ(countBoundaryEdges(seed), 0);
@@ -2094,7 +2107,7 @@ TEST(SymmetryPatch, FineMesh0011Rerun) {
 		EXPECT_EQ(chi, -4) << names[mi] << " topology";
 		EXPECT_GT(apac, 0.66) << names[mi] << " should approach 2/3";
 	}
-	_putenv_s("XTPMS_LOG_PLANE_DRIFT", "");
+	xtpmsSetEnv("XTPMS_LOG_PLANE_DRIFT", "");
 }
 
 // MCF+volume pipeline smoke: closed topology after a few Ortho-symmetric steps (no ADC).
@@ -2131,10 +2144,10 @@ TEST(SymmetryPatch, McfVolumeSmoke) {
 TEST(SymmetryPatch, EdgeLengthSweepAAC) {
 	const Vec3d hp(0.5, 0.5, 0.5);
 	const int res = 24;
-	_putenv_s("XTPMS_MCF_ONLY", "");
-	_putenv_s("XTPMS_MCF_VOLUME", "");
-	_putenv_s("XTPMS_MCF_VOL_TARGET", "");
-	_putenv_s("XTPMS_NO_SYM_PLANE_LOCK", "");
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_NO_SYM_PLANE_LOCK", "");
 
 	auto seed = makeClosedAxisCylinders(hp, 0.34, res);
 	ASSERT_EQ(countBoundaryEdges(seed), 0);
@@ -2275,7 +2288,7 @@ TEST(SymmetryPatch, DumpCylinderRemeshRebuildFailure) {
 		R"(c:\Users\zhangdi\AppData\Local\Cursor\AgentStores\cursor_agent_stores\bc-057c7ea2-4345-4112-bc07-21f76a00781e\files\media)");
 	std::filesystem::create_directories(mediaDir);
 	const std::filesystem::path failPath = mediaDir / "complex-edge-failure.obj";
-	_putenv_s("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
+	xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
 
 	auto remeshOnceRebuild = [&](xtpms::OrthoSymmetryMode mode, const char* tag) -> bool {
 		auto m = makeClosedAxisCylinders(hp, 0.34, 24);
@@ -2313,20 +2326,20 @@ TEST(SymmetryPatch, DumpCylinderRemeshRebuildFailure) {
 		return bnd2 == 0 && chi2 == -4;
 	};
 
-	_putenv_s("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
+	xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
 	const bool eighthOk = remeshOnceRebuild(xtpms::OrthoSymmetryMode::Eighth, "eighth");
-	_putenv_s("XTPMS_SYM_FAIL_DUMP", "");
+	xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", "");
 	const bool cubicOk = remeshOnceRebuild(xtpms::OrthoSymmetryMode::Cubic48, "cubic48");
 	std::cout << "[dump] eighth_close=" << eighthOk << " cubic48_close=" << cubicOk << "\n";
 	EXPECT_TRUE(eighthOk || cubicOk) << "remesh+rebuild must close in Eighth or Cubic48";
 	if (!eighthOk && !std::filesystem::exists(failPath)) {
 		auto m = makeClosedAxisCylinders(hp, 0.34, 24);
 		(void)xtpms::delaunayRemesh(m, ro);
-		_putenv_s("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
+		xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
 		xtpms::SymmetryPatch sym;
 		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
 		sym.rebuild(m);
-		_putenv_s("XTPMS_SYM_FAIL_DUMP", "");
+		xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", "");
 	}
 }
 
@@ -2468,6 +2481,110 @@ TEST(DelaunayRemesh, GyroidRemeshPreservesClosed) {
 	EXPECT_GT(mesh.n_faces(), 0u);
 
 	OpenMesh::IO::write_mesh(mesh, "gyroid_after_remesh.obj");
+}
+
+// scale=1 must reproduce pre-002323d defaultRemeshOptions (meanPeriod*0.1, min=10%,
+// adaptEps=1). Struct default adaptiveEps must not leak the old 0.6 sentinel.
+TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto pMesh = makeClosedSchwarzP(hp, 16);
+	auto cyl = makeClosedAxisCylinders(hp, 0.34, 16);
+	ASSERT_EQ(countBoundaryEdges(pMesh), 0);
+	ASSERT_EQ(countBoundaryEdges(cyl), 0);
+
+	EXPECT_DOUBLE_EQ(xtpms::RemeshOptions{}.adaptiveEps, 1.0);
+
+	for (auto* mesh : {&pMesh, &cyl}) {
+		const double meanPeriod = std::cbrt(mesh->latticeVolume());
+		const auto d1 = xtpms::defaultRemeshOptions(*mesh, 1.0);
+		EXPECT_NEAR(d1.targetLength, meanPeriod * 0.1, 1e-14);
+		EXPECT_NEAR(d1.minLength, d1.targetLength * 0.1, 1e-14);
+		EXPECT_DOUBLE_EQ(d1.adaptiveEps, 1.0);
+		EXPECT_DOUBLE_EQ(d1.targetLengthScale, 1.0);
+
+		const auto d2 = xtpms::defaultRemeshOptions(*mesh, 2.0);
+		EXPECT_NEAR(d2.targetLength, 2.0 * d1.targetLength, 1e-14);
+		EXPECT_NEAR(d2.minLength, d2.targetLength * 0.1, 1e-14);
+		EXPECT_DOUBLE_EQ(d2.targetLengthScale, 2.0);
+
+		// Unscaled overload / scale omitted ≡ scale 1.
+		const auto d0 = xtpms::defaultRemeshOptions(*mesh);
+		EXPECT_NEAR(d0.targetLength, d1.targetLength, 1e-14);
+		EXPECT_NEAR(d0.minLength, d1.minLength, 1e-14);
+	}
+
+	// Remesh pass at scale=1 on coarse P MC: may refine up to flat=0.1 (seed edges are
+	// coarser); must stay closed and report the legacy flat/min.
+	{
+		auto mesh = pMesh;
+		const int nv0 = int(mesh.n_vertices());
+		auto ro = xtpms::defaultRemeshOptions(mesh, 1.0);
+		EXPECT_NEAR(ro.targetLength, 0.1, 1e-14);
+		EXPECT_NEAR(ro.minLength, 0.01, 1e-14);
+		ro.outerIter = 2;
+		ro.innerIter = 5;
+		ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro));
+		const int nv1 = int(mesh.n_vertices());
+		std::cout << std::setprecision(17) << "[RemeshDefaults] P remesh scale=1 nv " << nv0
+				  << "->" << nv1 << " flat=" << ro.targetLength << " min=" << ro.minLength
+				  << "\n";
+		EXPECT_EQ(countBoundaryEdges(mesh), 0);
+		EXPECT_GT(nv1, 0);
+	}
+
+	// AAC/nv: scale=1 auto path (targetLength<0) == explicit pre-002323d lengths.
+	{
+		auto runArm = [&](const char* tag, bool useScale) {
+			auto mesh = cyl;
+			xtpms::TailorADCOptions opts;
+			opts.objectiveType = "apac";
+			opts.enableRemesh = true;
+			opts.remeshInterval = 5;
+			opts.enableSurgery = false;
+			opts.maxIter = 10;
+			opts.maxStep = 0.05;
+			opts.mcfWeight = 0.1;
+			opts.convergeTol = 1e-5;
+			opts.nfLimit = 300000;
+			opts.remeshOpts.outerIter = 1;
+			opts.remeshOpts.innerIter = 5;
+			if (useScale) {
+				opts.remeshOpts.targetLength = -1.0;
+				opts.remeshOpts.minLength = -1.0;
+				opts.remeshOpts.adaptiveEps = 1.0;
+				opts.remeshOpts.targetLengthScale = 1.0;
+			} else {
+				const auto d = xtpms::defaultRemeshOptions(mesh); // pre-002323d formula
+				opts.remeshOpts.targetLength = d.targetLength;
+				opts.remeshOpts.minLength = d.minLength;
+				opts.remeshOpts.adaptiveEps = 1.0;
+				opts.remeshOpts.targetLengthScale = 1.0;
+			}
+			double aac0 = 0.0;
+			{
+				auto geom = xtpms::computeVertexGeometry(mesh);
+				Eigen::MatrixX3d u;
+				aac0 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+			}
+			const int nv0 = int(mesh.n_vertices());
+			xtpms::tailorADC(mesh, opts);
+			double aac1 = 0.0;
+			{
+				auto geom = xtpms::computeVertexGeometry(mesh);
+				Eigen::MatrixX3d u;
+				aac1 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+			}
+			std::cout << std::setprecision(17) << "[RemeshDefaults] " << tag
+					  << " flat=" << xtpms::defaultRemeshOptions(cyl, 1.0).targetLength
+					  << " nv " << nv0 << "->" << mesh.n_vertices() << " AAC " << aac0 << "->"
+					  << aac1 << "\n";
+			return std::make_tuple(int(mesh.n_vertices()), aac1);
+		};
+		const auto [nvA, aacA] = runArm("scale1_auto", true);
+		const auto [nvE, aacE] = runArm("explicit_pre002323d", false);
+		EXPECT_EQ(nvA, nvE);
+		EXPECT_NEAR(aacA, aacE, 1e-12);
+	}
 }
 
 // ──────────────────────────────────────────────────────────

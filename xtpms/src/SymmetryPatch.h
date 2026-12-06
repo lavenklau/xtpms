@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -73,6 +74,10 @@ public:
 
 	/// Max |step component| along locked axes for tagged verts (after project should be ~0).
 	double maxTaggedStepNormal(const std::vector<Eigen::Vector3d> &field) const;
+
+	/// Per-vertex remesh locks from the last rebuild (bit layout = SymPlaneLock in
+	/// PeriodicRemesh.h). Prefer these over eps tagging. Empty if not rebuilt.
+	std::vector<std::uint16_t> exportRemeshLocks() const;
 
 	int octantVertices() const { return nPatch_; }
 
@@ -675,6 +680,29 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					  const Eigen::Vector3d &c0) {
 		return 0.5 * (b - a).cross(c0 - a).norm();
 	};
+	// Drop near-zero domain faces before stats/orbit. Snapping onto mirror edges can
+	// collapse a triangle onto the intersection line; orbiting that scrap creates
+	// disconnected ribbons (χ=+2 islands) while total χ stays unchanged.
+	{
+		constexpr double kMinDomainArea = 1e-12;
+		std::vector<std::array<int, 3>> kept;
+		kept.reserve(octFaces.size());
+		int degenerateSkipped = 0;
+		for (const auto &f : octFaces) {
+			const double a = triArea(oct[static_cast<std::size_t>(f[0])],
+									 oct[static_cast<std::size_t>(f[1])],
+									 oct[static_cast<std::size_t>(f[2])]);
+			if (a < kMinDomainArea) {
+				++degenerateSkipped;
+				continue;
+			}
+			kept.push_back(f);
+		}
+		if (degenerateSkipped > 0)
+			std::cerr << "[sym] skipped " << degenerateSkipped
+					  << " near-zero-area domain faces before orbit\n";
+		octFaces.swap(kept);
+	}
 	double domainArea = 0.0;
 	for (const auto &f : octFaces)
 		domainArea += triArea(oct[static_cast<std::size_t>(f[0])],
@@ -1253,6 +1281,11 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		std::cerr << "[sym] add_face rejected " << rejectedFaces << " / " << faces.size()
 				  << "\n";
 
+	// Disk-splits / flipped windings can still leave opposite-winding digons.
+	mesh.removeDuplicateFaces();
+	mesh.removeDegenerateFaces(1e-12);
+	mesh.removeTinyAreaComponents(1e-10);
+
 	if (const char *dumpPath = std::getenv("XTPMS_SYM_DUMP"))
 		mesh.saveUnitCell(dumpPath, /*split=*/true);
 
@@ -1705,6 +1738,74 @@ inline double SymmetryPatch::maxTaggedStepNormal(const std::vector<Eigen::Vector
 		}
 	}
 	return maxN;
+}
+
+inline std::vector<std::uint16_t> SymmetryPatch::exportRemeshLocks() const {
+	// Bit layout must match SymPlaneLock in PeriodicRemesh.h.
+	constexpr std::uint16_t kCx = 0x001, kPx = 0x008;
+	constexpr std::uint16_t kXY = 0x040, kYZ = 0x080, kXZ = 0x400;
+	constexpr std::uint16_t kXYo = 0x100, kYZo = 0x200, kXZo = 0x800;
+	std::vector<std::uint16_t> out;
+	if (nPatch_ <= 0 || patchOf_.empty())
+		return out;
+	out.assign(patchOf_.size(), 0);
+	for (std::size_t v = 0; v < patchOf_.size(); ++v) {
+		const int p = patchOf_[v];
+		if (p < 0 || p >= nPatch_)
+			continue;
+		const auto pk = static_cast<std::size_t>(p);
+		const auto &perm = (v < perm_.size()) ? perm_[v] : std::array<int, 3>{{0, 1, 2}};
+		const Eigen::Vector3d sg =
+			(v < sign_.size()) ? sign_[v] : Eigen::Vector3d(1.0, 1.0, 1.0);
+		std::uint16_t L = 0;
+		for (int a = 0; a < 3; ++a) {
+			const bool mir =
+				(pk < onMirror_.size()) && onMirror_[pk][static_cast<std::size_t>(a)];
+			const bool per =
+				(pk < onPeriodic_.size()) && onPeriodic_[pk][static_cast<std::size_t>(a)];
+			if (!mir && !per)
+				continue;
+			for (int j = 0; j < 3; ++j) {
+				if (perm[static_cast<std::size_t>(j)] != a)
+					continue;
+				if (mir)
+					L = static_cast<std::uint16_t>(L | (kCx << j));
+				if (per)
+					L = static_cast<std::uint16_t>(L | (kPx << j));
+			}
+		}
+		auto addDiag = [&](int a0, int a1) {
+			if (pk >= onDiag_.size())
+				return;
+			const int di = (a0 == 0 && a1 == 1) ? 0 : 1;
+			if (!onDiag_[pk][static_cast<std::size_t>(di)])
+				return;
+			int j0 = -1, j1 = -1;
+			for (int j = 0; j < 3; ++j) {
+				if (perm[static_cast<std::size_t>(j)] == a0)
+					j0 = j;
+				if (perm[static_cast<std::size_t>(j)] == a1)
+					j1 = j;
+			}
+			if (j0 < 0 || j1 < 0)
+				return;
+			if (j0 > j1)
+				std::swap(j0, j1);
+			const double s0 = (sg[j0] >= 0.0) ? 1.0 : -1.0;
+			const double s1 = (sg[j1] >= 0.0) ? 1.0 : -1.0;
+			const bool eq = (s0 * s1 > 0.0);
+			if (j0 == 0 && j1 == 1)
+				L = static_cast<std::uint16_t>(L | (eq ? kXY : kXYo));
+			else if (j0 == 1 && j1 == 2)
+				L = static_cast<std::uint16_t>(L | (eq ? kYZ : kYZo));
+			else if (j0 == 0 && j1 == 2)
+				L = static_cast<std::uint16_t>(L | (eq ? kXZ : kXZo));
+		};
+		addDiag(0, 1);
+		addDiag(1, 2);
+		out[v] = L;
+	}
+	return out;
 }
 
 } // namespace xtpms

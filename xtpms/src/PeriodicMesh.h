@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -178,6 +179,24 @@ public:
 	// null space in the FEM Laplacian.
 	int keepLargestComponent();
 
+	/// Number of face-adjacency connected components (boundary edges break adjacency).
+	/// After mergePeriodBoundary a closed cell should report 1.
+	int countFaceComponents();
+
+	/// Delete duplicate faces that reuse the same three vertex handles (any winding).
+	/// Remesh collapses can leave opposite-winding digons on mirror planes; those make
+	/// edges non-manifold (4 faces) and later rebuilds split them into islands.
+	/// Returns the number of deleted faces.
+	int removeDuplicateFaces();
+
+	/// Delete faces whose periodic area is < minArea, then isolated vertices.
+	/// Returns the number of deleted faces.
+	int removeDegenerateFaces(double minArea);
+
+	/// Delete whole face-components whose total area is < minArea (tiny islands / digons).
+	/// Does not keepLargest — only removes small scraps. Returns deleted face count.
+	int removeTinyAreaComponents(double minArea);
+
 	// Truncate cross-period edges at periodic boundaries; the mesh is no longer periodically closed
 	// after truncation. splitEdges=true: Phase 1 splits edges at boundaries + Phase 2
 	// dupPeriodFaces splitEdges=false: Phase 2 dupPeriodFaces only (avoids bumps introduced by
@@ -231,5 +250,20 @@ private:
 	bool latticeOrthogonal_{true};
 	Vec3d halfPeriod_{};
 };
+
+/// Process-wide scrub counters. Cleanup passes should rarely fire once the remesh
+/// common-neighbour guard is in place; non-zero fire counts during a sweep mean
+/// another digon/island source remains.
+struct MeshScrubCounters {
+	std::uint64_t duplicateFacesDeleted{0};
+	std::uint64_t degenerateFacesDeleted{0};
+	std::uint64_t tinyComponentFacesDeleted{0};
+	std::uint64_t duplicateFires{0}; // calls with deleted > 0
+	std::uint64_t degenerateFires{0};
+	std::uint64_t tinyComponentFires{0};
+};
+MeshScrubCounters& meshScrubCounters();
+void resetMeshScrubCounters();
+MeshScrubCounters meshScrubCountersSnapshot();
 
 } // namespace xtpms

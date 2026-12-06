@@ -131,6 +131,9 @@ struct TailorADCOptions {
 	// Log per-vertex mean curvature H = |Hv|/(2 As) every N iters after remesh; 0 = off.
 	// Written under outputDir (or "." if outputDir is empty).
 	int logMeanCurvatureInterval{0};
+	// Append outputDir/history.csv each iter: iter,obj,aac,meanAbsH (H = |Hv|/(2As); for
+	// period L, report H·L with L=2*|halfPeriod| — caller interprets scale).
+	bool logHistory{false};
 	// Dump before-surgery mesh (befsur_<iter>.obj) to outputDir; off by default.
 	bool logSurgery{false};
 
@@ -138,6 +141,19 @@ struct TailorADCOptions {
 	// sets remeshOpts.symmetry from symmetryMode (Ortho / Cubic). Prefer remeshOpts.symmetry.
 	bool symmetryOrtho{false};
 	OrthoSymmetryMode symmetryMode{OrthoSymmetryMode::Eighth};
+
+	/// Written by tailorADC: last iteration index entered (0-based), and how often the
+	/// lastGoodSymmetric safety restore fired (rebuild/ADC/longedge continue-not-abort).
+	mutable int completedIters{0};
+	mutable int safetyRestoreCount{0};
+
+	/// If true, abort when face-component count exceeds 1 after remesh or rebuild
+	/// (topology split / digon island). Leaves the split mesh in place for diagnosis.
+	bool abortOnComponentSplit{false};
+	/// Filled when abortOnComponentSplit fires.
+	mutable int splitFailIter{-1};
+	mutable int splitFailNComp{0};
+	mutable std::string splitFailStage;
 };
 
 // ADC shape optimization main loop

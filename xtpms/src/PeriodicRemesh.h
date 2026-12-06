@@ -4,6 +4,7 @@
 #include "SymmetryPatch.h"
 
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace xtpms {
@@ -24,6 +25,46 @@ inline RemeshSymmetry remeshSymmetryFor(OrthoSymmetryMode m) {
 	return (m == OrthoSymmetryMode::Cubic48) ? RemeshSymmetry::Cubic : RemeshSymmetry::Ortho;
 }
 
+/// Bitmask of exact symmetry constraints on a vertex (world axes).
+/// 0x001/002/004: lock x/y/z to cell centre; 0x008/010/020: lock x/y/z to {0,L};
+/// 0x040/080/400: x=y / y=z / x=z through centre; 0x100/200/800: opposite-sign orbits.
+using SymPlaneLock = std::uint16_t;
+
+constexpr SymPlaneLock kSymLockCx = 0x001, kSymLockCy = 0x002, kSymLockCz = 0x004;
+constexpr SymPlaneLock kSymLockPx = 0x008, kSymLockPy = 0x010, kSymLockPz = 0x020;
+constexpr SymPlaneLock kSymLockXY = 0x040, kSymLockYZ = 0x080;
+constexpr SymPlaneLock kSymLockXYopp = 0x100, kSymLockYZopp = 0x200;
+constexpr SymPlaneLock kSymLockXZ = 0x400, kSymLockXZopp = 0x800;
+
+enum class SymVertClass { Interior = 0, Plane = 1, Curve = 2, Corner = 3 };
+
+inline int symPlaneConstraintCount(SymPlaneLock L) {
+	int n = 0;
+	for (int a = 0; a < 3; ++a) {
+		const SymPlaneLock axis = static_cast<SymPlaneLock>((kSymLockCx | kSymLockPx) << a);
+		if (L & axis)
+			++n;
+	}
+	if (L & (kSymLockXY | kSymLockXYopp))
+		++n;
+	if (L & (kSymLockYZ | kSymLockYZopp))
+		++n;
+	if (L & (kSymLockXZ | kSymLockXZopp))
+		++n;
+	return n;
+}
+
+inline SymVertClass classifySymVert(SymPlaneLock L) {
+	const int n = symPlaneConstraintCount(L);
+	if (n <= 0)
+		return SymVertClass::Interior;
+	if (n == 1)
+		return SymVertClass::Plane;
+	if (n == 2)
+		return SymVertClass::Curve;
+	return SymVertClass::Corner;
+}
+
 struct RemeshOptions {
 	int outerIter{1};
 	int innerIter{5};
@@ -31,7 +72,8 @@ struct RemeshOptions {
 	double splitRatio{1.5};		// split edge when length > targetLen * splitRatio
 	double collapseRatio{0.5};	// collapse edge when length < targetLen * collapseRatio
 	double minLength{-1.0};		// <0 means auto-set to targetLength/4
-	double adaptiveEps{0.6};	// curvature-adaptive parameter (>0 to enable)
+	double adaptiveEps{1.0};	// curvature-adaptive parameter (>0 to enable)
+								// must match defaultRemeshOptions (was 0.6; leaked into ADC)
 								// eps = (1/adaptiveEps) / min(halfPeriod)
 								// L_target = flatLen * eps / (sqrt(|K_total|) + eps)
 								// K_total = 4H² - 2K  (same dimension as 1/length²)
@@ -52,8 +94,12 @@ struct RemeshOptions {
 	/// 0 = Eighth (axis mirrors + period), 1 = Cubic48 (also x=y, y=z diagonals).
 	/// Derived from symmetry when symmetry != None; kept for callers that set it directly.
 	int orthoSymMode{0};
-	/// Absolute world tolerance used only to *tag* verts that already lie on a plane.
+	/// Absolute world tolerance used only to *tag* verts that already lie on a plane
+	/// when inheritedSymLocks is empty (cold start / no prior rebuild).
 	double symPlaneTagEps{1e-5};
+	/// Per-vertex locks from the last symmetry rebuild (source of truth). When size equals
+	/// n_vertices at remesh start, eps tagging is skipped and these labels are inherited.
+	std::vector<SymPlaneLock> inheritedSymLocks;
 };
 
 /// Maps from the last symmetrizeMesh / SymmetryPatch::rebuild (project + plane constrain).
@@ -90,23 +136,28 @@ inline void constrainSymmetricPlanes(PeriodicTriMesh& mesh, const SymmetryMaps& 
 	maps.constrainToPlanes(mesh);
 }
 
-/// Bitmask: 0x01/02/04 lock x/y/z to cell centre; 0x08/10/20 lock x/y/z to {0,L};
-/// 0x40 lock x=y; 0x80 lock y=z.
-using SymPlaneLock = unsigned char;
-
 /// Count edges whose periodic short image (a→a+wrap(b−a)) strictly straddles a centre
 /// mirror (and Oh diagonals if cubic). Endpoint-on-plane does not count. Raw Euclidean
 /// endpoints without wrap falsely count 0↔L seams — always use this wrap-aware count.
 int countOrthoMirrorCrossEdges(const PeriodicTriMesh& mesh, int orthoSymMode = 0,
 							   double planeEps = 1e-5);
 
-// Generate recommended remesh parameters based on the period size
-inline RemeshOptions defaultRemeshOptions(const PeriodicTriMesh& mesh) {
+/// Max residual of eps-tagged verts to their exact mirror/period/diagonal planes.
+/// Used as a pre-rebuild drift check when rebuild labels are not yet available.
+double maxEpsTaggedSymDrift(const PeriodicTriMesh& mesh, int orthoSymMode = 0,
+							double planeEps = 1e-5);
+
+// Generate recommended remesh parameters based on the period size.
+// `scale` is the sole resolution knob (--remesh-scale / targetLengthScale): it multiplies
+// the flat target; min stays 10% of flat. scale=1 matches pre-002323d defaults.
+inline RemeshOptions defaultRemeshOptions(const PeriodicTriMesh& mesh, double scale = 1.0) {
 	const double meanPeriod = std::cbrt(mesh.latticeVolume());
+	const double s = (scale > 0.0) ? scale : 1.0;
 	RemeshOptions opts;
-	opts.targetLength = meanPeriod * 0.1;
+	opts.targetLength = meanPeriod * 0.1 * s;
 	opts.minLength = opts.targetLength * 0.1;
 	opts.adaptiveEps = 1.0;
+	opts.targetLengthScale = s;
 	opts.outerIter = 1;
 	opts.innerIter = 5;
 	return opts;

@@ -56,6 +56,20 @@ std::filesystem::path outRoot() {
 	return mediaRoot() / "surface-discovery";
 }
 
+// CLI surgery controls for all tailorADC paths (discovery / rerun / bench / …).
+// Default off — matches prior hard-coded enableSurgery=false.
+struct DiscoverySurgeryCli {
+	bool enable = false;
+	int startIter = 0;	 // --surgery-start → TailorADCOptions::surgeryStartIter
+	int interval = 4;	 // --surgery-interval → TailorADCOptions::surgeryInterval
+} g_discoverySurgery;
+
+void applyDiscoverySurgery(xtpms::TailorADCOptions& opts) {
+	opts.enableSurgery = g_discoverySurgery.enable;
+	opts.surgeryStartIter = g_discoverySurgery.startIter;
+	opts.surgeryInterval = g_discoverySurgery.interval;
+}
+
 // Unit-cell OBJ export with periodic seams cut (splitUnitCell), never welded across 0/L.
 bool saveSplitUnitCell(const xtpms::PeriodicTriMesh& mesh, const std::filesystem::path& path) {
 	return mesh.saveUnitCell(path.string(), /*split=*/true, /*splitEdges=*/true);
@@ -945,7 +959,7 @@ int runRerunMode(const Vec3d& hp, double L, int mcRes, const std::vector<LibEntr
 		opts.objectiveType = "apac";
 		opts.enableRemesh = true;
 		opts.remeshInterval = 5;
-		opts.enableSurgery = false;
+		applyDiscoverySurgery(opts);
 		opts.maxIter = maxIter;
 		opts.convergeTol = 1e-5;
 		opts.stepTol = 1e-3;
@@ -1127,7 +1141,7 @@ int runBenchAdaptive(const std::filesystem::path& seedPath, const Vec3d& hp, dou
 		opts.objectiveType = "apac";
 		opts.enableRemesh = true;
 		opts.remeshInterval = 5;
-		opts.enableSurgery = false;
+		applyDiscoverySurgery(opts);
 		opts.maxIter = maxIter;
 		opts.convergeTol = 1e-5;
 		opts.stepTol = 1e-3;
@@ -1586,7 +1600,7 @@ int runOneTask(const SeedSpec& specIn, const Vec3d& hp, double L, int mcRes, int
 	opts.objectiveType = "apac";
 	opts.enableRemesh = true;
 	opts.remeshInterval = 5;
-	opts.enableSurgery = false;
+	applyDiscoverySurgery(opts);
 	opts.maxIter = maxIter;
 	opts.convergeTol = 1e-5;
 	opts.stepTol = 1e-3;
@@ -1717,6 +1731,13 @@ int main(int argc, char** argv) {
 		}
 		if (a == "--task" && i + 1 < argc)
 			taskId = std::atoi(argv[++i]);
+		// Surgery: default off. --surgery enables; start/interval match main CLI names.
+		if (a == "--surgery" || a == "--enable-surgery")
+			g_discoverySurgery.enable = true;
+		if (a == "--surgery-start" && i + 1 < argc)
+			g_discoverySurgery.startIter = std::atoi(argv[++i]);
+		if (a == "--surgery-interval" && i + 1 < argc)
+			g_discoverySurgery.interval = std::atoi(argv[++i]);
 	}
 	if (const char* envTask = std::getenv("SLURM_ARRAY_TASK_ID")) {
 		if (taskId < 0)
@@ -1734,7 +1755,10 @@ int main(int argc, char** argv) {
 			  << " mcRes=" << mcRes << (doRerun ? " MODE=rerun" : "")
 			  << (libOnly ? " MODE=lib-only" : "")
 			  << (enumSeeds ? " MODE=enum-seeds" : "")
-			  << (taskId > 0 ? (" MODE=task:" + std::to_string(taskId)) : "") << "\n";
+			  << (taskId > 0 ? (" MODE=task:" + std::to_string(taskId)) : "")
+			  << " surgery=" << (g_discoverySurgery.enable ? "on" : "off")
+			  << " surgeryStart=" << g_discoverySurgery.startIter
+			  << " surgeryInterval=" << g_discoverySurgery.interval << "\n";
 
 	if (verifySplit) {
 		if (verifyPath.empty())
@@ -1792,7 +1816,7 @@ int main(int argc, char** argv) {
 			opts.objectiveType = "apac";
 			opts.enableRemesh = true;
 			opts.remeshInterval = 5;
-			opts.enableSurgery = false;
+			applyDiscoverySurgery(opts);
 			opts.maxIter = 40;
 			opts.convergeTol = 1e-5;
 			opts.stepTol = 1e-3;
@@ -2055,7 +2079,7 @@ int main(int argc, char** argv) {
 			opts.objectiveType = "apac";
 			opts.enableRemesh = true;
 			opts.remeshInterval = 5;
-			opts.enableSurgery = false;
+			applyDiscoverySurgery(opts);
 			opts.maxIter = maxIter;
 			opts.convergeTol = 1e-5;
 			opts.stepTol = 1e-3;

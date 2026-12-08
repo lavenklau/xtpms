@@ -94,11 +94,13 @@ struct RemeshOptions {
 	/// 0 = Eighth (axis mirrors + period), 1 = Cubic48 (also x=y, y=z diagonals).
 	/// Derived from symmetry when symmetry != None; kept for callers that set it directly.
 	int orthoSymMode{0};
-	/// Absolute world tolerance used only to *tag* verts that already lie on a plane
-	/// when inheritedSymLocks is empty (cold start / no prior rebuild).
+	/// Absolute world tolerance used to tag verts that already lie on a plane / diagonal
+	/// from current coordinates (see retagSymPlaneLocksFromCoords).
 	double symPlaneTagEps{1e-5};
-	/// Per-vertex locks from the last symmetry rebuild (source of truth). When size equals
-	/// n_vertices at remesh start, eps tagging is skipped and these labels are inherited.
+	/// Per-vertex plane locks for remesh / rebuild. Must match current coordinates: ADC
+	/// clears and retags via retagSymPlaneLocksFromCoords before each rebuild (and does
+	/// not carry exportRemeshLocks across iterations — a stale Cz on a moved free vert
+	/// would set onMirror and clamp z to c).
 	std::vector<SymPlaneLock> inheritedSymLocks;
 };
 
@@ -147,6 +149,13 @@ int countOrthoMirrorCrossEdges(const PeriodicTriMesh& mesh, int orthoSymMode = 0
 /// Used as a pre-rebuild drift check when rebuild labels are not yet available.
 double maxEpsTaggedSymDrift(const PeriodicTriMesh& mesh, int orthoSymMode = 0,
 							double planeEps = 1e-5);
+
+/// Clear prior lock bits and retag every vertex from its current world coordinates
+/// (centre mirrors, period faces, and Oh diagonals when orthoSymMode != 0). Uses
+/// |coord - plane| <= planeEps only — no orbit export, no epsilon weld.
+std::vector<SymPlaneLock> retagSymPlaneLocksFromCoords(const PeriodicTriMesh& mesh,
+													  int orthoSymMode = 0,
+													  double planeEps = 1e-5);
 
 // Generate recommended remesh parameters based on the period size.
 // `scale` is the sole resolution knob (--remesh-scale / targetLengthScale): it multiplies

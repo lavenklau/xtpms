@@ -463,13 +463,16 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 	// straddles; SH then opens the cell (bnd>0). After one rebuild the surface lies on the
 	// mirrors, remesh only micro-perturbs, and endpoint-t reuse keeps the next rebuild closed
 	// with stable AAC (see RemeshRebuildStageProbe).
-	auto refreshInheritedLocks = [&]() {
+	// Retag mi/pe/diag from current coordinates. Do not carry exportRemeshLocks —
+	// verts move between rebuilds and a stale Cz on a free vert sets onMirror[z].
+	auto retagLocksFromCoords = [&](PeriodicTriMesh& m) {
 		remeshOpts.inheritedSymLocks.clear();
 		if (!sym.enabled)
 			return;
-		const auto raw = sym.exportRemeshLocks();
-		remeshOpts.inheritedSymLocks.assign(raw.begin(), raw.end());
+		remeshOpts.inheritedSymLocks = retagSymPlaneLocksFromCoords(
+			m, remeshOpts.orthoSymMode, remeshOpts.symPlaneTagEps);
 	};
+	auto refreshInheritedLocks = [&]() { retagLocksFromCoords(mesh); };
 	if (sym.enabled) {
 		// Caller (e.g. discovery warm.rebuild → exportRemeshLocks) may already have
 		// pe/mi labels sized to this mesh. The initial rebuild must consume them:
@@ -684,6 +687,9 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				remeshOptsIter.inheritedSymLocks.clear();
 			} else {
 				remeshOptsIter.symmetry = remeshOpts.symmetry;
+				// Coordinate retag (not exportRemeshLocks) so remesh cannot project a
+				// free vert that still carries a stale Cz from a prior rebuild.
+				retagLocksFromCoords(mesh);
 				remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
 			}
 			std::vector<SymPlaneLock> remeshLocks;
@@ -735,8 +741,9 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		// [2.4] symmetry: rebuild as check + orbit weld; report pre/post drift.
 		if (sym.enabled) {
 			PeriodicTriMesh preRebuild = mesh;
-			// Snapshot locks that will be fed to rebuild (must match preRebuild.nv).
-			// refreshInheritedLocks() after a failed rebuild reseats to the open cell.
+			// Discard remesh/export lock bits; retag from pre-rebuild coordinates so a
+			// free vert that drifted off a plane (Oh48 v936 qz≈0.42) cannot keep Cz.
+			retagLocksFromCoords(preRebuild);
 			const std::vector<SymPlaneLock> preRebuildLocks = remeshOpts.inheritedSymLocks;
 			const int crossBefore =
 				countOrthoMirrorCrossEdges(preRebuild, remeshOpts.orthoSymMode, 1e-5);
@@ -1345,13 +1352,14 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 
 	SymmetryMaps sym;
 	configureSymmetryMaps(sym, remeshOpts.symmetry);
-	auto refreshMcfLocks = [&]() {
+	auto retagMcfLocksFromCoords = [&](PeriodicTriMesh& m) {
 		remeshOpts.inheritedSymLocks.clear();
 		if (!sym.enabled)
 			return;
-		const auto raw = sym.exportRemeshLocks();
-		remeshOpts.inheritedSymLocks.assign(raw.begin(), raw.end());
+		remeshOpts.inheritedSymLocks = retagSymPlaneLocksFromCoords(
+			m, remeshOpts.orthoSymMode, remeshOpts.symPlaneTagEps);
 	};
+	auto refreshMcfLocks = [&]() { retagMcfLocksFromCoords(mesh); };
 	if (sym.enabled) {
 		const std::vector<std::uint16_t>* lockPtr = nullptr;
 		if (remeshOpts.inheritedSymLocks.size() == mesh.n_vertices())
@@ -1380,6 +1388,7 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 			RemeshOptions remeshOptsIter = remeshOpts;
 			if (remeshOptsIter.failureDumpDir.empty())
 				remeshOptsIter.failureDumpDir = dumpDir;
+			retagMcfLocksFromCoords(mesh);
 			remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
 			std::vector<SymPlaneLock> remeshLocks;
 			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
@@ -1417,6 +1426,8 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 				maxEpsTaggedSymDrift(mesh, remeshOpts.orthoSymMode, 1e-5);
 			std::cerr << std::setprecision(8) << "[sym] mcf pre-rebuild iter=" << iter
 					  << " drift=" << driftBefore << "\n";
+			// Clear remesh/export bits; retag from current coordinates before rebuild.
+			retagMcfLocksFromCoords(mesh);
 			symmetrizeMesh(mesh, sym, nullptr, &remeshOpts.inheritedSymLocks);
 			refreshMcfLocks();
 			std::cerr << std::setprecision(8) << "[sym] mcf post-rebuild iter=" << iter

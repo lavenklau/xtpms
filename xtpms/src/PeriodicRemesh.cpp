@@ -582,8 +582,9 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 	};
 	OpenMesh::VPropHandleT<SymPlaneLock> lockProp;
 	int nLocked = 0;
-	// Inherit rebuild locks when available. For Cubic, merge with eps tags so orbit
-	// diagonal images (x=-y etc.) that exportRemeshLocks may miss still get locked.
+	// Prefer caller locks when sized to nv (ADC retags from coordinates before remesh /
+	// rebuild). For Cubic, OR eps tags so diagonal images still get locked. Empty /
+	// mismatched → pure coordinate tag (no cross-iteration exportRemeshLocks).
 	const bool useInherited =
 		lockPlanes && opts.inheritedSymLocks.size() == mesh.n_vertices();
 	if (lockPlanes) {
@@ -1586,6 +1587,23 @@ double maxEpsTaggedSymDrift(const PeriodicTriMesh& mesh, int orthoSymMode, doubl
 		maxD = std::max(maxD, (q - p).cwiseAbs().maxCoeff());
 	}
 	return maxD;
+}
+
+std::vector<SymPlaneLock> retagSymPlaneLocksFromCoords(const PeriodicTriMesh& mesh,
+													  int orthoSymMode, double planeEps) {
+	const bool cubic = orthoSymMode != 0;
+	const Vec3d hp = mesh.halfPeriod();
+	const Vec3d c = hp;
+	const Vec3d period(2.0 * hp[0], 2.0 * hp[1], 2.0 * hp[2]);
+	const Eigen::Vector3d cE = toEig(c);
+	const Eigen::Vector3d periodE = toEig(period);
+	std::vector<SymPlaneLock> out(mesh.n_vertices(), 0);
+	for (auto vh : mesh.vertices()) {
+		const Vec3d p = mesh.point(vh);
+		out[static_cast<std::size_t>(vh.idx())] =
+			tagVertPlanes(toEig(p), cE, periodE, planeEps, cubic);
+	}
+	return out;
 }
 
 int makeIntrinsicDelaunay(PeriodicTriMesh& mesh) {

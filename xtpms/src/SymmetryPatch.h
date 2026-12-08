@@ -1178,8 +1178,8 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		octFaces.swap(kept);
 	}
 
-	// pe/mi membership is carried by inheritedSymLocks through remesh → rebuild.
-	// Do not invent pe from open-silhouette / face majority after the fact.
+	// pe/mi membership comes from the locksIn vector (ADC retags from coordinates
+	// before each rebuild). Do not invent pe from open-silhouette / face majority.
 	double domainArea = 0.0;
 	for (const auto &f : octFaces)
 		domainArea += triArea(oct[static_cast<std::size_t>(f[0])],

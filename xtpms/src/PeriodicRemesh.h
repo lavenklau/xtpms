@@ -118,10 +118,11 @@ inline void configureSymmetryMaps(SymmetryMaps& maps, RemeshSymmetry sym) {
 }
 
 inline void symmetrizeMesh(PeriodicTriMesh& mesh, SymmetryMaps& maps,
-						   SymRebuildStats* stats = nullptr) {
+						   SymRebuildStats* stats = nullptr,
+						   const std::vector<std::uint16_t>* inheritedLocks = nullptr) {
 	if (!maps.enabled)
 		return;
-	maps.rebuild(mesh, stats);
+	maps.rebuild(mesh, stats, inheritedLocks);
 }
 
 inline void projectSymmetricField(std::vector<Eigen::Vector3d>& field, const SymmetryMaps& maps) {
@@ -163,10 +164,38 @@ inline RemeshOptions defaultRemeshOptions(const PeriodicTriMesh& mesh, double sc
 	return opts;
 }
 
+/// Eighth only (`peAsMirror`): vert must not cross or land on a forbidden
+/// orthorhombic symmetry plane. Crossing uses unfolded `p0 + wrap(p1-p0)`
+/// (sign only, no eps). On hit, keeps `p1[b] = p0[b]` and does **not** OR a
+/// new lock (twins would otherwise collapse onto the same cut). Cubic/Oh: no-op.
+///
+/// - Locked (`L != 0`): forbids other-axis planes relative to each pe/mi bit on A
+///   (pe@A × pe@B {0,L} | pe@A × mi@B {c} | mi@A × mi@B {c} | mi@A × pe@B {0,L}).
+/// - Free (`L == 0`): forbids **all** pe {0,L} and mi {c} on every axis — surface
+///   may only meet a symmetry plane at a locked section vertex (no free straddle).
+bool refuseLockedAcrossOtherPlane(const Eigen::Vector3d& p0, Eigen::Vector3d& p1,
+								  SymPlaneLock L, const Eigen::Vector3d& period,
+								  bool peAsMirror);
+
+/// Backward-compatible name for the pe×pe subset; same as refuseLockedAcrossOtherPlane.
+inline bool refusePeLockedAcrossOtherPe(const Eigen::Vector3d& p0, Eigen::Vector3d& p1,
+										SymPlaneLock L, const Eigen::Vector3d& period,
+										bool peAsMirror) {
+	return refuseLockedAcrossOtherPlane(p0, p1, L, period, peAsMirror);
+}
+
+/// Faces whose three verts share a pe or centre-mirror lock (in-plane patch).
+int countInPlaneLockedFaces(const PeriodicTriMesh& mesh,
+							const std::vector<SymPlaneLock>& locks);
+
 // Periodic Delaunay remesh: adjustEdgeLengths + fixDelaunay + smoothByCircumcenter.
 // Returns false if an excessively long Euclidean edge is detected after periodShift
 // (before/after meshes dumped when failureDumpDir / debugOutputDir / cwd is writable).
-bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts = RemeshOptions{});
+/// Remesh. When `outLocks` is non-null and plane lock is on, writes the final
+/// per-vertex SymPlaneLock vector (size == n_vertices, compact indices) so the
+/// caller can feed the next remesh / rebuild without falling back to eps tags.
+bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts = RemeshOptions{},
+					std::vector<SymPlaneLock>* outLocks = nullptr);
 
 // Intrinsic Delaunay: iteratively flip non-Delaunay interior edges (vertices fixed).
 // Returns the number of flips performed. Used before curvature / singularity measure.

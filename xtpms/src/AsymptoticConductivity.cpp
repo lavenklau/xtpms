@@ -398,7 +398,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		const auto userFailDir = opts.remeshOpts.failureDumpDir;
 		const auto userLocks = opts.remeshOpts.inheritedSymLocks;
 		const auto userSym = symKind;
-		// Single path: flat=meanPeriod*0.1*scale, min=10%*flat, adaptEps=1 (e90fcea norm).
+		// Single path: 11064900 densify (flat=0.05·P·scale, min=clamp(0.35·neck,...)·scale).
 		remeshOpts = defaultRemeshOptions(mesh, opts.remeshOpts.targetLengthScale);
 		// Preserve user-specified non-default parameters (incl. symmetry + feature locks).
 		if (opts.remeshOpts.outerIter != 1)
@@ -471,7 +471,14 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		remeshOpts.inheritedSymLocks.assign(raw.begin(), raw.end());
 	};
 	if (sym.enabled) {
-		symmetrizeMesh(mesh, sym);
+		// Caller (e.g. discovery warm.rebuild → exportRemeshLocks) may already have
+		// pe/mi labels sized to this mesh. The initial rebuild must consume them:
+		// without locks, mirror verts are only recovered via exact q[a]==0 after a
+		// float round-trip, and rebuild(rebuild(x)) opens (bnd>0).
+		const std::vector<std::uint16_t>* lockPtr = nullptr;
+		if (remeshOpts.inheritedSymLocks.size() == mesh.n_vertices())
+			lockPtr = &remeshOpts.inheritedSymLocks;
+		symmetrizeMesh(mesh, sym, nullptr, lockPtr);
 		int bnd = 0;
 		for (auto eh : mesh.edges())
 			if (mesh.is_boundary(eh))
@@ -610,6 +617,13 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			RemeshOptions remeshOptsIter = remeshOpts;
 			if (remeshOptsIter.failureDumpDir.empty())
 				remeshOptsIter.failureDumpDir = dumpDir;
+			// Optional per-stage remesh dumps (obj+locks) for twin provenance.
+			if (const char* rd = std::getenv("XTPMS_REMESH_DEBUG")) {
+				remeshOptsIter.debugOutputDir =
+					std::string(rd) + "/iter" + std::to_string(iter);
+				std::error_code ec;
+				std::filesystem::create_directories(remeshOptsIter.debugOutputDir, ec);
+			}
 			// Plane lock follows remeshOpts.symmetry (applyRemeshSymmetryFlags inside remesh).
 			// XTPMS_NO_SYM_PLANE_LOCK=1 disables the lock (diagnostic only).
 			if (std::getenv("XTPMS_NO_SYM_PLANE_LOCK") != nullptr) {
@@ -619,7 +633,8 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				remeshOptsIter.symmetry = remeshOpts.symmetry;
 				remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
 			}
-			if (!delaunayRemesh(mesh, remeshOptsIter)) {
+			std::vector<SymPlaneLock> remeshLocks;
+			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
 				std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
 						  << iter << "\n";
 				// Remesh already dumped its before/after; also keep pre-remesh snapshot.
@@ -629,6 +644,8 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				restoreBest();
 				break;
 			}
+			if (!remeshLocks.empty())
+				remeshOpts.inheritedSymLocks = std::move(remeshLocks);
 			logDrift("after_remesh", iter);
 			bool hasBoundary = false;
 			for (auto e_it = mesh.edges_begin(); e_it != mesh.edges_end() && !hasBoundary; ++e_it) {
@@ -736,14 +753,73 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		// [2.4] symmetry: rebuild as check + orbit weld; report pre/post drift.
 		if (sym.enabled) {
 			PeriodicTriMesh preRebuild = mesh;
+			// Snapshot locks that will be fed to rebuild (must match preRebuild.nv).
+			// refreshInheritedLocks() after a failed rebuild reseats to the open cell.
+			const std::vector<SymPlaneLock> preRebuildLocks = remeshOpts.inheritedSymLocks;
 			const int crossBefore =
 				countOrthoMirrorCrossEdges(preRebuild, remeshOpts.orthoSymMode, 1e-5);
 			const double driftBefore =
 				maxEpsTaggedSymDrift(preRebuild, remeshOpts.orthoSymMode, 1e-5);
 			std::cerr << std::setprecision(8) << "[sym] pre-rebuild iter=" << iter
 					  << " drift=" << driftBefore << " mirrorCross=" << crossBefore << "\n";
+			if (remeshOpts.inheritedSymLocks.size() == preRebuild.n_vertices()) {
+				const int nInPlane =
+					countInPlaneLockedFaces(preRebuild, remeshOpts.inheritedSymLocks);
+				std::cerr << "[sym] pre-rebuild inPlaneLockedFaces=" << nInPlane << "\n";
+				if (nInPlane > 0 && std::getenv("XTPMS_ASSERT_NO_INPLANE") != nullptr) {
+					std::cerr << "tailorADC abort: in-plane pe/mi faces before rebuild at iter "
+							  << iter << " n=" << nInPlane << "\n";
+					restoreBest();
+					break;
+				}
+			}
+			// Eighth invariant: no straddle edges (mi@c or pe@0/L) before rebuild —
+			// free verts must not cross symmetry planes; section meets them only at locks.
+			const bool assertStraddle =
+				remeshOpts.orthoSymMode == 0 && crossBefore > 0;
 			SymRebuildStats rebuildStats;
-			symmetrizeMesh(mesh, sym, &rebuildStats);
+			if (assertStraddle) {
+				std::cerr << "[sym] pre-rebuild ASSERT straddle=" << crossBefore
+						  << " at iter " << iter
+						  << " (skip rebuild; restore closed cell)\n";
+				if (!dumpDir.empty()) {
+					const std::string base =
+						dumpDir + "/rollback_iter" + std::to_string(iter) + "_prerebuild";
+					preRebuild.saveUnitCell(base + ".obj", /*split=*/false);
+					std::ofstream lk(base + "_locks.txt");
+					lk << "# SymPlaneLock nv=" << preRebuildLocks.size()
+					   << " straddleAssert=" << crossBefore << "\n";
+					for (SymPlaneLock L : preRebuildLocks)
+						lk << static_cast<unsigned>(L) << "\n";
+				}
+				rebuildStats.domainFaces = 0;
+				rebuildStats.rejected = crossBefore;
+				mesh = beforeRemesh;
+				symmetrizeMesh(mesh, sym);
+				refreshInheritedLocks();
+				int bndSkip = 0;
+				for (auto eh : mesh.edges())
+					if (mesh.is_boundary(eh))
+						++bndSkip;
+				if (bndSkip > 0 || meshChi(mesh) != chi0) {
+					if (restoreLastGoodSymmetric("straddle-pre-rebuild", iter)) {
+						conv.objHistory.clear();
+						conv.stepHistory.clear();
+						continue;
+					}
+					std::cerr << "tailorADC abort: straddle>0 and cannot restore at iter "
+							  << iter << "\n";
+					restoreBest();
+					break;
+				}
+				std::cerr << "[tailorADC] restored pre-remesh cell after straddle assert\n";
+				if (sym.enabled) {
+					lastGoodSymmetric = mesh;
+					haveLastGood = true;
+				}
+				// Skip the normal post-rebuild bookkeeping below; jump to dump/step.
+			} else {
+			symmetrizeMesh(mesh, sym, &rebuildStats, &remeshOpts.inheritedSymLocks);
 			refreshInheritedLocks();
 			std::cerr << std::setprecision(8) << "[sym] post-rebuild iter=" << iter
 					  << " drift=" << sym.maxTaggedPlaneDrift(mesh) << "\n";
@@ -764,6 +840,13 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 					const std::string base =
 						dumpDir + "/rollback_iter" + std::to_string(iter) + "_prerebuild";
 					preRebuild.saveUnitCell(base + ".obj", /*split=*/false);
+					{
+						std::ofstream lk(base + "_locks.txt");
+						lk << "# SymPlaneLock per vertex (nv=" << preRebuildLocks.size()
+						   << ") bitlayout=Cx/Cy/Cz/Px/Py/Pz/... matching PeriodicRemesh.h\n";
+						for (SymPlaneLock L : preRebuildLocks)
+							lk << static_cast<unsigned>(L) << "\n";
+					}
 					if (rebuildStats.domainFaces > 0)
 						rebuildStats.domainMesh.saveUnitCell(base + "_domain.obj",
 															 /*split=*/false);
@@ -884,6 +967,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				if (!checkComponents("rebuild", iter))
 					break;
 			}
+			} // else !assertStraddle
 		}
 
 		// [2.5] sanity check after surgery/remesh
@@ -896,6 +980,17 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				restoreBest();
 				break;
 			}
+		}
+
+		// Optional every-iter dump (obj + locks) for pe-face twin provenance.
+		if (!dumpDir.empty() && std::getenv("XTPMS_DUMP_EVERY_ITER") != nullptr) {
+			const std::string base = dumpDir + "/every_iter_" + std::to_string(iter);
+			mesh.saveUnitCell(base + ".obj", /*split=*/false);
+			std::ofstream lk(base + "_locks.txt");
+			lk << "# SymPlaneLock nv=" << remeshOpts.inheritedSymLocks.size()
+			   << " iter=" << iter << "\n";
+			for (SymPlaneLock L : remeshOpts.inheritedSymLocks)
+				lk << static_cast<unsigned>(L) << "\n";
 		}
 
 		// [3] save intermediate
@@ -1129,6 +1224,32 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			// let them drift; write the exact plane coordinates from the last rebuild tags.
 			if (sym.enabled)
 				constrainSymmetricPlanes(mesh, sym);
+			// Eighth: verts must not cross symmetry planes (unfolded step). Locked: other-axis
+			// pe/mi; free: any pe{0,L}/mi{c}. Refuse keeps old b — no snap onto the cut.
+			if (sym.enabled && remeshOpts.orthoSymMode == 0 &&
+				remeshOpts.inheritedSymLocks.size() == mesh.n_vertices()) {
+				const Eigen::Vector3d period = 2.0 * toEig(mesh.halfPeriod());
+				int nRefuse = 0, nRefuseFree = 0, nRefuseLocked = 0;
+				for (auto v_it = mesh.vertices_begin(); v_it != mesh.vertices_end(); ++v_it) {
+					VH vh = *v_it;
+					const std::size_t i = static_cast<std::size_t>(vh.idx());
+					const SymPlaneLock L = remeshOpts.inheritedSymLocks[i];
+					Eigen::Vector3d p0 = toEig(beforeStep.point(vh));
+					Eigen::Vector3d p1 = toEig(mesh.point(vh));
+					if (refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true)) {
+						mesh.set_point(vh, toOM(p1));
+						++nRefuse;
+						if (L)
+							++nRefuseLocked;
+						else
+							++nRefuseFree;
+					}
+				}
+				if (nRefuse > 0)
+					std::cerr << "[sym] plane-no-cross refuse=" << nRefuse
+							  << " free=" << nRefuseFree << " locked=" << nRefuseLocked
+							  << " iter=" << iter << "\n";
+			}
 			logDrift("after_step_constrain", iter);
 			if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
 					mesh, beforeStep, "step_iter" + std::to_string(iter), dumpDir, maxFrac)) {
@@ -1250,7 +1371,10 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 		remeshOpts.inheritedSymLocks.assign(raw.begin(), raw.end());
 	};
 	if (sym.enabled) {
-		symmetrizeMesh(mesh, sym);
+		const std::vector<std::uint16_t>* lockPtr = nullptr;
+		if (remeshOpts.inheritedSymLocks.size() == mesh.n_vertices())
+			lockPtr = &remeshOpts.inheritedSymLocks;
+		symmetrizeMesh(mesh, sym, nullptr, lockPtr);
 		int bnd = 0;
 		for (auto eh : mesh.edges())
 			if (mesh.is_boundary(eh))
@@ -1275,10 +1399,13 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 			if (remeshOptsIter.failureDumpDir.empty())
 				remeshOptsIter.failureDumpDir = dumpDir;
 			remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
-			if (!delaunayRemesh(mesh, remeshOptsIter)) {
+			std::vector<SymPlaneLock> remeshLocks;
+			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
 				std::cerr << "runMcfVolumeTPMS abort: remesh longedge at iter " << iter << "\n";
 				break;
 			}
+			if (!remeshLocks.empty())
+				remeshOpts.inheritedSymLocks = std::move(remeshLocks);
 			bool hasBoundary = false;
 			for (auto e_it = mesh.edges_begin(); e_it != mesh.edges_end() && !hasBoundary; ++e_it)
 				if (mesh.is_boundary(*e_it))
@@ -1308,7 +1435,7 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 				maxEpsTaggedSymDrift(mesh, remeshOpts.orthoSymMode, 1e-5);
 			std::cerr << std::setprecision(8) << "[sym] mcf pre-rebuild iter=" << iter
 					  << " drift=" << driftBefore << "\n";
-			symmetrizeMesh(mesh, sym);
+			symmetrizeMesh(mesh, sym, nullptr, &remeshOpts.inheritedSymLocks);
 			refreshMcfLocks();
 			std::cerr << std::setprecision(8) << "[sym] mcf post-rebuild iter=" << iter
 					  << " drift=" << sym.maxTaggedPlaneDrift(mesh) << "\n";
@@ -1369,6 +1496,19 @@ void runMcfVolumeTPMS(PeriodicTriMesh& mesh, const McfVolumeOptions& opts) {
 			mesh.set_point(vh, toOM(p));
 		}
 		constrainSymmetricPlanes(mesh, sym);
+		if (sym.enabled && remeshOpts.orthoSymMode == 0 &&
+			remeshOpts.inheritedSymLocks.size() == mesh.n_vertices()) {
+			const Eigen::Vector3d period = 2.0 * toEig(mesh.halfPeriod());
+			for (auto v_it = mesh.vertices_begin(); v_it != mesh.vertices_end(); ++v_it) {
+				VH vh = *v_it;
+				const std::size_t i = static_cast<std::size_t>(vh.idx());
+				const SymPlaneLock L = remeshOpts.inheritedSymLocks[i];
+				Eigen::Vector3d p0 = toEig(beforeStep.point(vh));
+				Eigen::Vector3d p1 = toEig(mesh.point(vh));
+				if (refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true))
+					mesh.set_point(vh, toOM(p1));
+			}
+		}
 		if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
 				mesh, beforeStep, "mcfvol_step_iter" + std::to_string(iter), dumpDir, maxFrac)) {
 			std::cerr << "runMcfVolumeTPMS abort: longedge after step at iter " << iter << "\n";

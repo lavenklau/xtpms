@@ -19,8 +19,10 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <Eigen/Core>
@@ -48,6 +50,8 @@ struct SymRebuildStats {
 	int boundaryEdges = 0;
 	int chi = 0;
 	int groupSize = 0;
+	int planarSkipped = 0; // mi/pe planar-face coset copies not emitted
+	int weldDupFaces = 0;  // combinatorial duplicate faces dropped at L/0 weld
 	/// Domain as an open mesh (world coords); for diagnostics only.
 	PeriodicTriMesh domainMesh;
 };
@@ -59,7 +63,11 @@ public:
 
 	/// Cut the fundamental domain out of `mesh`, rebuild the full cell from the group
 	/// orbit, and replace `mesh` by the rebuilt (exactly symmetric) mesh.
-	void rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats = nullptr);
+	/// `inheritedLocks` (optional): SymPlaneLock per mesh vertex (size == n_vertices).
+	/// When provided, pe/mi(/diag bits ignored here) come from locks — not re-guessed
+	/// from drifted coordinates. Remesh must write these back each pass.
+	void rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats = nullptr,
+				 const std::vector<std::uint16_t> *inheritedLocks = nullptr);
 
 	/// Aggregate a per-vertex field onto the domain (summing over the group orbit) and
 	/// expand it back so the field is group-invariant.
@@ -209,7 +217,8 @@ inline std::vector<GEl> buildGroup(OrthoSymmetryMode mode) {
 
 } // namespace symmetry_detail
 
-inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats) {
+inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats,
+								   const std::vector<std::uint16_t> *inheritedLocks) {
 	if (stats)
 		*stats = SymRebuildStats{};
 	if (!mesh.isOrthogonalLattice()) {
@@ -226,11 +235,364 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	const Eigen::Vector3d period = 2.0 * half;
 	cellHalf_ = half;
 
-	mesh.splitUnitCell(/*splitEdges=*/true);
+	// Attach locks BEFORE splitUnitCell. splitUnitCell inherits parent-edge shared
+	// locks onto new period splits and copies locks across Phase-2 lattice images;
+	// clear() would otherwise zero every bit and force a silent geometry fallback.
+	//
+	// Lock sources (first match wins):
+	//   1) explicit inheritedLocks argument (remesh / tailorADC handoff)
+	//   2) mesh property v:inSymLock left by a prior rebuild (idempotent rebuild(rebuild(x)))
+	// Without either, pe/mi fall back to post-cut geometry: pe stamped on world 0/L,
+	// mi only when q[a]==0 exactly — float round-trip off c then treats mirror verts
+	// as ordinary and the second rebuild opens.
+	std::vector<std::uint16_t> meshLockBuf;
+	const std::vector<std::uint16_t>* locksIn = inheritedLocks;
+	if (locksIn && locksIn->size() != mesh.n_vertices()) {
+		std::cerr << "[sym] inheritedLocks size " << locksIn->size()
+				  << " != n_vertices " << mesh.n_vertices()
+				  << " — trying mesh v:inSymLock / geometry classify\n";
+		locksIn = nullptr;
+	}
+	mesh.request_vertex_status();
+	if (!locksIn) {
+		OpenMesh::VPropHandleT<std::uint16_t> existing;
+		if (mesh.get_property_handle(existing, "v:inSymLock")) {
+			meshLockBuf.assign(mesh.n_vertices(), 0);
+			bool any = false;
+			for (auto vh : mesh.vertices()) {
+				if (mesh.status(vh).deleted())
+					continue;
+				const std::uint16_t L = mesh.property(existing, vh);
+				meshLockBuf[static_cast<std::size_t>(vh.idx())] = L;
+				if (L)
+					any = true;
+			}
+			if (any) {
+				locksIn = &meshLockBuf;
+				std::cerr << "[sym] using mesh v:inSymLock for pe/mi (" << mesh.n_vertices()
+						  << " verts, pre-split)\n";
+			}
+		}
+	}
 
-	// ---- 1. Topological octant cut.
-	// Original mesh vertices map to at most one octant index.  SH intersections are
-	// shared per cut-edge (endpoint oct ids + clip axis) — no coordinate key / tol weld.
+	OpenMesh::VPropHandleT<std::uint16_t> inLockProp;
+	bool useLockProp = false;
+	if (locksIn && locksIn->size() == mesh.n_vertices()) {
+		mesh.request_vertex_status();
+		if (!mesh.get_property_handle(inLockProp, "v:inSymLock"))
+			mesh.add_property(inLockProp, "v:inSymLock");
+		for (auto vh : mesh.vertices())
+			mesh.property(inLockProp, vh) =
+				(*locksIn)[static_cast<std::size_t>(vh.idx())];
+		useLockProp = true;
+		if (inheritedLocks && inheritedLocks->size() == mesh.n_vertices())
+			std::cerr << "[sym] using inheritedSymLocks for pe/mi (" << mesh.n_vertices()
+					  << " verts, pre-split)\n";
+	}
+
+	mesh.request_face_status();
+	mesh.request_edge_status();
+	if (std::getenv("XTPMS_TRACE_PE499")) {
+		// Pre-split ordered star of input verts 496–499 (cw face ring).
+		for (int iv = 496; iv <= 499; ++iv) {
+			if (iv >= static_cast<int>(mesh.n_vertices()))
+				continue;
+			auto vh = mesh.vertex_handle(iv);
+			if (!vh.is_valid() || mesh.status(vh).deleted())
+				continue;
+			const auto p = toEig(mesh.point(vh));
+			std::uint16_t Lbit = 0;
+			if (useLockProp)
+				Lbit = mesh.property(inLockProp, vh);
+			int nFaces = 0;
+			double zMin = 1e9, zMax = -1e9;
+			int longZedges = 0;
+			std::cerr << "[trace499] INPUT-RING v=" << iv << " world=(" << p[0] << ","
+					  << p[1] << "," << p[2] << ") lock=0x" << std::hex << Lbit << std::dec
+					  << " faces:";
+			for (auto he : mesh.voh_range(vh)) {
+				if (!he.is_valid() || mesh.is_boundary(he))
+					continue;
+				auto fh = mesh.face_handle(he);
+				if (!fh.is_valid())
+					continue;
+				++nFaces;
+				int opp[2] = {-1, -1};
+				int oi = 0;
+				for (auto fv : mesh.fv_range(fh)) {
+					if (fv.idx() == iv)
+						continue;
+					if (oi < 2)
+						opp[oi++] = fv.idx();
+				}
+				auto vo = mesh.to_vertex_handle(he);
+				const auto q = toEig(mesh.point(vo));
+				zMin = std::min(zMin, q[2]);
+				zMax = std::max(zMax, q[2]);
+				const auto w = toEig(mesh.wrapVector(toOM(q - p)));
+				const bool longZ =
+					std::abs((q - p)[2]) > 0.5 * period[2] && std::abs(w[2]) < 0.5 * period[2];
+				if (longZ)
+					++longZedges;
+				std::cerr << " [" << nFaces - 1 << "]f" << fh.idx() << "=(" << iv << ","
+						  << opp[0] << "," << opp[1] << ") spoke=" << vo.idx()
+						  << " dz=" << (q[2] - p[2]) << " wrapZ=" << w[2]
+						  << (longZ ? " LONG" : "");
+			}
+			std::cerr << " | starFaces=" << nFaces << " spokeZ=[" << zMin << "," << zMax
+					  << "] longZ=" << longZedges << "\n";
+		}
+	}
+
+	// ---- Phase A: period cut = same verified export path (splitUnitCell).
+	// Yields an open mesh in [0,L]^3 with distinct 0-face and L-face copies.
+	mesh.splitUnitCell(/*splitEdges=*/true);
+	// clear() inside splitUnitCell drops property handles — rebind by name.
+	if (useLockProp) {
+		if (!mesh.get_property_handle(inLockProp, "v:inSymLock")) {
+			std::cerr << "[sym] inSymLock missing after splitUnitCell — geometry classify\n";
+			useLockProp = false;
+		}
+	}
+	// Classify pe from locks + exact 0/L only. Phase2 may leave free period-copies
+	// slightly outside [0,L] (e.g. z=L+7e-6). Do NOT clamp those onto L and pe-stamp
+	// them (that minted fake pe verts like 001 oct14). Instead: split edges that
+	// cross 0/L at the plane (new cut gets exact 0/L/c + locks), leave original
+	// endpoints untouched, then drop faces that still touch an outside vert so the
+	// outside scrap (and its free copy) is discarded with the clip.
+	{
+		constexpr std::uint16_t kLockPx = 0x008;
+		constexpr std::uint16_t kLockCx = 0x001;
+		if (!useLockProp) {
+			mesh.request_vertex_status();
+			if (!mesh.get_property_handle(inLockProp, "v:inSymLock"))
+				mesh.add_property(inLockProp, "v:inSymLock");
+			useLockProp = true;
+		}
+		mesh.request_edge_status();
+		mesh.request_halfedge_status();
+		mesh.request_face_status();
+
+		auto getLock = [&](PeriodicTriMesh::VertexHandle vh) -> std::uint16_t {
+			return mesh.property(inLockProp, vh);
+		};
+		auto setLock = [&](PeriodicTriMesh::VertexHandle vh, std::uint16_t Lbit) {
+			mesh.property(inLockProp, vh) = Lbit;
+		};
+		auto outsideAxis = [&](double wa, int a) -> int {
+			// -1 inside/on-plane, 0 outside below 0, 1 outside above L.
+			if (wa < 0.0)
+				return 0;
+			if (wa > period[a])
+				return 1;
+			return -1;
+		};
+
+		int nOutsideCuts = 0;
+		for (int axis = 0; axis < 3; ++axis) {
+			std::vector<PeriodicTriMesh::EdgeHandle> toSplit;
+			for (auto eit = mesh.edges_begin(); eit != mesh.edges_end(); ++eit) {
+				if (mesh.status(*eit).deleted())
+					continue;
+				auto he = mesh.halfedge_handle(*eit, 0);
+				auto v0 = mesh.from_vertex_handle(he);
+				auto v1 = mesh.to_vertex_handle(he);
+				if (!v0.is_valid() || !v1.is_valid() || mesh.status(v0).deleted() ||
+					mesh.status(v1).deleted())
+					continue;
+				const double a0 = static_cast<double>(mesh.point(v0)[axis]);
+				const double a1 = static_cast<double>(mesh.point(v1)[axis]);
+				const int o0 = outsideAxis(a0, axis);
+				const int o1 = outsideAxis(a1, axis);
+				// Exactly one end strictly outside [0,L] ⇒ edge crosses 0 or L.
+				if ((o0 < 0) == (o1 < 0))
+					continue;
+				toSplit.push_back(*eit);
+			}
+			for (auto eh : toSplit) {
+				if (!eh.is_valid() || mesh.status(eh).deleted())
+					continue;
+				auto he = mesh.halfedge_handle(eh, 0);
+				auto vFrom = mesh.from_vertex_handle(he);
+				auto vTo = mesh.to_vertex_handle(he);
+				if (!vFrom.is_valid() || !vTo.is_valid() || mesh.status(vFrom).deleted() ||
+					mesh.status(vTo).deleted())
+					continue;
+				const Eigen::Vector3d p0 = toEig(mesh.point(vFrom));
+				const Eigen::Vector3d p1 = toEig(mesh.point(vTo));
+				const double a0 = p0[axis];
+				const double a1 = p1[axis];
+				const int o0 = outsideAxis(a0, axis);
+				const int o1 = outsideAxis(a1, axis);
+				if ((o0 < 0) == (o1 < 0))
+					continue;
+				const int oOut = (o0 >= 0) ? o0 : o1;
+				const double cut = (oOut == 1) ? period[axis] : 0.0;
+				const double denom = a1 - a0;
+				if (std::abs(denom) < 1e-15)
+					continue;
+				double t = (cut - a0) / denom;
+				// New cut at the plane — never snap an endpoint onto 0/L.
+				if (t < 1e-6)
+					t = 1e-6;
+				else if (t > 1.0 - 1e-6)
+					t = 1.0 - 1e-6;
+				PeriodicTriMesh::Point cpt;
+				for (int k = 0; k < 3; ++k)
+					cpt[k] = static_cast<DefaultTriMesh::Scalar>((1.0 - t) * p0[k] +
+																 t * p1[k]);
+				cpt[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
+				std::uint16_t Lshare = static_cast<std::uint16_t>(
+					(getLock(vFrom) & getLock(vTo)) |
+					static_cast<std::uint16_t>(kLockPx << axis));
+				// If the cut lands on another period / centre plane, lock it there too.
+				for (int b = 0; b < 3; ++b) {
+					if (b == axis)
+						continue;
+					const double b0 = p0[b];
+					const double b1 = p1[b];
+					const bool sharedPe =
+						(getLock(vFrom) & getLock(vTo) &
+						 static_cast<std::uint16_t>(kLockPx << b)) != 0;
+					const bool exactPe =
+						(b0 == b1 && (b0 == 0.0 || b0 == period[b]));
+					const bool sharedMi =
+						(getLock(vFrom) & getLock(vTo) &
+						 static_cast<std::uint16_t>(kLockCx << b)) != 0;
+					const bool exactMi = (b0 == b1 && b0 == c[b]);
+					if (exactPe || sharedPe) {
+						const bool atL =
+							exactPe ? (b0 == period[b])
+									: (0.5 * (b0 + b1) >= 0.5 * period[b]);
+						cpt[b] = static_cast<DefaultTriMesh::Scalar>(atL ? period[b]
+																		: 0.0);
+						Lshare = static_cast<std::uint16_t>(
+							Lshare | static_cast<std::uint16_t>(kLockPx << b));
+					} else if (exactMi || sharedMi) {
+						cpt[b] = static_cast<DefaultTriMesh::Scalar>(c[b]);
+						Lshare = static_cast<std::uint16_t>(
+							Lshare | static_cast<std::uint16_t>(kLockCx << b));
+					}
+				}
+				// Exact centre-plane hit on the cut axis itself (rare for period cut).
+				if (cut == c[axis])
+					Lshare = static_cast<std::uint16_t>(
+						Lshare | static_cast<std::uint16_t>(kLockCx << axis));
+				auto nv = mesh.split(eh, cpt);
+				setLock(nv, Lshare);
+				++nOutsideCuts;
+			}
+		}
+		if (nOutsideCuts > 0)
+			std::cerr << "[sym] outside-period edge cuts=" << nOutsideCuts
+					  << " (free copies left outside; not clamped to pe)\n";
+
+		int nOutsideFaces = 0;
+		for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+			if (mesh.status(*fit).deleted())
+				continue;
+			bool outside = false;
+			for (auto vh : mesh.fv_range(*fit)) {
+				const Eigen::Vector3d pw = toEig(mesh.point(vh));
+				for (int a = 0; a < 3; ++a) {
+					if (pw[a] < 0.0 || pw[a] > period[a]) {
+						outside = true;
+						break;
+					}
+				}
+				if (outside)
+					break;
+			}
+			if (outside) {
+				mesh.delete_face(*fit, true);
+				++nOutsideFaces;
+			}
+		}
+		if (nOutsideFaces > 0) {
+			mesh.garbage_collection();
+			// GC compacts; rebind by name in case the handle was invalidated.
+			if (!mesh.get_property_handle(inLockProp, "v:inSymLock"))
+				mesh.add_property(inLockProp, "v:inSymLock");
+			std::cerr << "[sym] dropped " << nOutsideFaces
+					  << " faces touching verts outside [0,L]\n";
+		}
+
+		int nPe = 0;
+		for (auto vh : mesh.vertices()) {
+			if (mesh.status(vh).deleted())
+				continue;
+			auto p = mesh.point(vh);
+			std::uint16_t Lbit = mesh.property(inLockProp, vh);
+			// Exact 0/L only — never move free verts, never distance-snap.
+			for (int a = 0; a < 3; ++a) {
+				const double wa = static_cast<double>(p[a]);
+				if (wa == 0.0 || wa == period[a])
+					Lbit = static_cast<std::uint16_t>(
+						Lbit | static_cast<std::uint16_t>(kLockPx << a));
+			}
+			mesh.property(inLockProp, vh) = Lbit;
+			if (Lbit & 0x038)
+				++nPe;
+		}
+		std::cerr << "[sym] period-cut open cell: nv=" << mesh.n_vertices()
+				  << " peLocked=" << nPe << " (pe stamped on exact 0/L only)\n";
+		if (std::getenv("XTPMS_TRACE_PE499")) {
+			// Open-mesh star of surviving idx 499 and any pe_z@L verts near its xy.
+			auto dumpOpenRing = [&](int iv, const char *tag) {
+				if (iv < 0 || iv >= static_cast<int>(mesh.n_vertices()))
+					return;
+				auto vh = mesh.vertex_handle(iv);
+				if (!vh.is_valid() || mesh.status(vh).deleted())
+					return;
+				const auto p = toEig(mesh.point(vh));
+				std::cerr << "[trace499] OPEN-RING " << tag << " v=" << iv << " world=("
+						  << p[0] << "," << p[1] << "," << p[2] << ") faces:";
+				int n = 0;
+				for (auto he : mesh.voh_range(vh)) {
+					if (!he.is_valid() || mesh.is_boundary(he))
+						continue;
+					auto fh = mesh.face_handle(he);
+					if (!fh.is_valid())
+						continue;
+					int opp[2] = {-1, -1}, oi = 0;
+					for (auto fv : mesh.fv_range(fh)) {
+						if (fv.idx() == iv)
+							continue;
+						if (oi < 2)
+							opp[oi++] = fv.idx();
+					}
+					std::cerr << " [" << n++ << "]f" << fh.idx() << "=(" << iv << ","
+							  << opp[0] << "," << opp[1] << ")";
+				}
+				std::cerr << " | n=" << n << "\n";
+			};
+			dumpOpenRing(499, "idx499");
+			// 499 sits on pe_z: OPEN must keep both 499@L and 499@0 images. Their
+			// faces (translate 0-image by +L on z) should union to INPUT's 8 once.
+			const double tx = 0.859992, ty = 0.994985, tz = period[2];
+			int vL = -1, v0 = -1;
+			for (auto vh : mesh.vertices()) {
+				if (mesh.status(vh).deleted())
+					continue;
+				const auto p = toEig(mesh.point(vh));
+				if (std::hypot(p[0] - tx, p[1] - ty) > 1e-3)
+					continue;
+				if (std::abs(p[2] - tz) <= 1e-8)
+					vL = vh.idx();
+				else if (std::abs(p[2]) <= 1e-8)
+					v0 = vh.idx();
+			}
+			if (vL >= 0)
+				dumpOpenRing(vL, "499@L");
+			if (v0 >= 0)
+				dumpOpenRing(v0, "499@0");
+			std::cerr << "[trace499] OPEN 499 images: vL=" << vL << " v0=" << v0
+					  << " (union of rings should match INPUT 8 faces once)\n";
+		}
+	}
+
+	// ---- Phase B: mirror clip at x/y/z=c — ordinary plane SH, no period wrap.
+	// Keep [c,L]^3. New cut verts get mi; pe is inherited from stamped locks.
 	std::vector<Eigen::Vector3d> oct;
 	std::vector<std::array<bool, 3>> onMirror;
 	std::vector<std::array<bool, 3>> onPeriodic;
@@ -276,12 +638,28 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	std::map<OctCutKey, int> octCutCache;
 	std::map<MixCutKey, int> mixCutCache;
 
+	// Provenance for each oct vert (debug duplicate pe ids without eps unify).
+	struct OctOrigin {
+		enum Kind : int { OrigMesh = 0, MeshCut = 1, OctCut = 2, MixCut = 3, LateNew = 4 };
+		Kind kind = LateNew;
+		int a = -1;	 // mesh idx / oct id / mesh idx
+		int b = -1;	 // mesh idx / oct id / cut oct id
+		int axis = -1;
+		int meshFace = -1;
+		int meshIdx = -1; // OrigMesh only
+	};
+	std::vector<OctOrigin> octOrigin;
+	int clipFaceCounter = 0;
+
 	auto forceFlags = [&](Eigen::Vector3d &q, std::array<bool, 3> &mi, std::array<bool, 3> &pe) {
 		for (int a = 0; a < 3; ++a) {
 			if (mi[static_cast<std::size_t>(a)])
-				q[a] = 0.0;
+				q[a] = 0.0; // on mirror plane world=c
+			// pe@L → +half (inside FD); pe@0 → -half (outside). Never fold 0-face
+			// into L: that made OrigMesh pe@0/pe@L share one q and split domain links
+			// (oct-dup 12903/12909 class → multi-fan → disk-splits).
 			if (pe[static_cast<std::size_t>(a)])
-				q[a] = half[a];
+				q[a] = (q[a] >= 0.0) ? half[a] : -half[a];
 		}
 	};
 
@@ -298,12 +676,15 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				   onPeriodic[static_cast<std::size_t>(id)]);
 	};
 
-	auto newOct = [&](Eigen::Vector3d q, std::array<bool, 3> mi, std::array<bool, 3> pe) {
+	auto newOct = [&](Eigen::Vector3d q, std::array<bool, 3> mi, std::array<bool, 3> pe,
+					  OctOrigin origin) {
 		forceFlags(q, mi, pe);
 		const int id = static_cast<int>(oct.size());
 		oct.push_back(q);
 		onMirror.push_back(mi);
 		onPeriodic.push_back(pe);
+		origin.meshFace = clipFaceCounter;
+		octOrigin.push_back(origin);
 		return id;
 	};
 
@@ -316,7 +697,10 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			orFlags(id, mi, pe);
 			return id;
 		}
-		const int id = newOct(q, mi, pe);
+		OctOrigin og;
+		og.kind = OctOrigin::OrigMesh;
+		og.meshIdx = midx;
+		const int id = newOct(q, mi, pe, og);
 		if (midx >= 0 && midx < static_cast<int>(meshToOct.size()))
 			meshToOct[static_cast<std::size_t>(midx)] = id;
 		return id;
@@ -355,31 +739,38 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 
 	std::vector<std::array<int, 3>> octFaces;
 	int crossCount = 0, keepCount = 0;
+	constexpr std::uint16_t kLockCx = 0x001, kLockPx = 0x008;
+	// pe@0 +L fold into FD reverted: under Eighth, L is a mirror; pe@0+L lands at
+	// L+δ outside the FD and overlaps mirror images of interior faces (v15:
+	// pe0FoldFaces=1816, ratio≈5.16, χ=841). FD pe star must be the [c,L] half
+	// after cutting faces that cross L along that mirror — not whole-face fold.
 	for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+		++clipFaceCounter;
 		std::vector<PVert> poly;
-		// Classification snap only (remesh float noise).  Dedup stays topological —
-		// meshToOct / cut-edge caches — never a coordinate key weld.
-		// Only the L-side period face (q≈+half) enters the octant; world≈0 stays at
-		// q≈−half and is clipped out — its image is created by orbit L↔0 pairing.
-		// Classify-only snap for remesh float noise (weld stays topological).
-		constexpr double planeEps = 1e-5;
+		// Mirror clip only: q = world - c, keep q >= 0. pe/mi from stamped locks
+		// (period cut already separated 0/L). No wrapVector, no pe from soft distance.
 		for (auto vh : mesh.fv_range(*fit)) {
-			const Eigen::Vector3d world = toEig(mesh.point(vh));
 			PVert v;
 			v.vh = vh;
 			v.fromMesh = true;
+			const Eigen::Vector3d world = toEig(mesh.point(vh));
 			v.q = world - c;
+			std::uint16_t Lbit = 0;
+			if (useLockProp && vh.is_valid() && !mesh.status(vh).deleted())
+				Lbit = mesh.property(inLockProp, vh);
 			for (int a = 0; a < 3; ++a) {
-				if (std::abs(world[a] - c[a]) <= planeEps || std::abs(v.q[a]) <= planeEps) {
+				const bool lockMi =
+					(Lbit & static_cast<std::uint16_t>(kLockCx << a)) != 0;
+				const bool lockPe =
+					(Lbit & static_cast<std::uint16_t>(kLockPx << a)) != 0;
+				if (lockMi || v.q[a] == 0.0) {
 					v.mi[static_cast<std::size_t>(a)] = true;
 					v.q[a] = 0.0;
 				}
-				if (std::abs(world[a] - period[a]) <= planeEps ||
-					std::abs(v.q[a] - half[a]) <= planeEps) {
+				if (lockPe) {
 					v.pe[static_cast<std::size_t>(a)] = true;
-					v.q[a] = half[a];
-				} else if (std::abs(world[a]) <= planeEps) {
-					v.pe[static_cast<std::size_t>(a)] = true; // tag only; keep q = −half
+					// 0-face pe is outside [c,L]; L-face pe stays at +half.
+					v.q[a] = (world[a] >= c[a]) ? half[a] : -half[a];
 				}
 			}
 			poly.push_back(v);
@@ -395,31 +786,30 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		}
 
 		for (int axis = 0; axis < 3 && !poly.empty(); ++axis) {
-			// No tEps endpoint snap: remesh keeps mirror/period verts locked on-plane, so SH
-			// should only see exact plane hits or genuine straddles (cut at the intersection).
 			std::vector<PVert> out;
 			for (std::size_t i = 0; i < poly.size(); ++i) {
 				PVert a = poly[i];
 				PVert b = poly[(i + 1) % poly.size()];
-				// Classify-only graze for float noise. Keep tiny — large graze opens bnd>0.
-				constexpr double grazeEps = 1e-8;
-				if (std::abs(a.q[axis]) <= grazeEps) {
-					a.q[axis] = 0.0;
-					a.mi[static_cast<std::size_t>(axis)] = true;
-				}
-				if (std::abs(b.q[axis]) <= grazeEps) {
-					b.q[axis] = 0.0;
-					b.mi[static_cast<std::size_t>(axis)] = true;
-				}
 				const double da = a.q[axis], db = b.q[axis];
 				if (da >= 0.0) {
 					++keepCount;
 					if (da == 0.0)
 						a.mi[static_cast<std::size_t>(axis)] = true;
-					if (a.id < 0 && a.fromMesh)
+					// Do not mint OrigMesh ids for pe@0 (q=-half on a pe axis) during
+					// intermediate axis keeps — forceFlags used to fold those to +half
+					// and collide with pe@L. Outside verts stay id=-1 until clipped away.
+					bool outside = false;
+					for (int aa = 0; aa < 3; ++aa)
+						if (a.q[aa] < 0.0)
+							outside = true;
+					if (a.id < 0 && a.fromMesh && !outside)
 						a.id = origOct(a.vh, a.q, a.mi, a.pe);
-					else if (a.id < 0)
-						a.id = newOct(a.q, a.mi, a.pe);
+					else if (a.id < 0 && !outside) {
+						OctOrigin og;
+						og.kind = OctOrigin::LateNew;
+						og.axis = axis;
+						a.id = newOct(a.q, a.mi, a.pe, og);
+					}
 					out.push_back(a);
 				}
 				if ((da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0)) {
@@ -429,14 +819,17 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					q.fromMesh = false;
 					q.q = a.q + t * (b.q - a.q);
 					q.q[axis] = 0.0;
-					q.mi[static_cast<std::size_t>(axis)] = true;
+					q.mi[static_cast<std::size_t>(axis)] = true; // new mirror cut
 					for (int o = 0; o < 3; ++o) {
 						if (o == axis)
 							continue;
 						q.mi[static_cast<std::size_t>(o)] =
-							a.mi[static_cast<std::size_t>(o)] && b.mi[static_cast<std::size_t>(o)];
+							a.mi[static_cast<std::size_t>(o)] &&
+							b.mi[static_cast<std::size_t>(o)];
+						// Inherit pe only when both ends share it.
 						q.pe[static_cast<std::size_t>(o)] =
-							a.pe[static_cast<std::size_t>(o)] && b.pe[static_cast<std::size_t>(o)];
+							a.pe[static_cast<std::size_t>(o)] &&
+							b.pe[static_cast<std::size_t>(o)];
 					}
 
 					if (a.fromMesh && b.fromMesh) {
@@ -447,36 +840,62 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 							q.id = it->second;
 							orFlags(q.id, q.mi, q.pe);
 						} else {
-							q.id = newOct(q.q, q.mi, q.pe);
+							OctOrigin og;
+							og.kind = OctOrigin::MeshCut;
+							og.a = ck.lo;
+							og.b = ck.hi;
+							og.axis = axis;
+							q.id = newOct(q.q, q.mi, q.pe, og);
 							meshCutCache.emplace(ck, q.id);
 						}
 					} else if (!a.fromMesh && !b.fromMesh) {
-						if (a.id < 0)
-							a.id = newOct(a.q, a.mi, a.pe);
-						if (b.id < 0)
-							b.id = newOct(b.q, b.mi, b.pe);
+						if (a.id < 0) {
+							OctOrigin og;
+							og.kind = OctOrigin::LateNew;
+							og.axis = axis;
+							a.id = newOct(a.q, a.mi, a.pe, og);
+						}
+						if (b.id < 0) {
+							OctOrigin og;
+							og.kind = OctOrigin::LateNew;
+							og.axis = axis;
+							b.id = newOct(b.q, b.mi, b.pe, og);
+						}
 						OctCutKey ck{std::min(a.id, b.id), std::max(a.id, b.id), axis};
 						auto it = octCutCache.find(ck);
 						if (it != octCutCache.end()) {
 							q.id = it->second;
 							orFlags(q.id, q.mi, q.pe);
 						} else {
-							q.id = newOct(q.q, q.mi, q.pe);
+							OctOrigin og;
+							og.kind = OctOrigin::OctCut;
+							og.a = ck.lo;
+							og.b = ck.hi;
+							og.axis = axis;
+							q.id = newOct(q.q, q.mi, q.pe, og);
 							octCutCache.emplace(ck, q.id);
 						}
 					} else {
-						// Mixed mesh↔cut edge: never insert an exterior mesh vert into oct.
 						const PVert &meshEnd = a.fromMesh ? a : b;
 						PVert &cutEnd = a.fromMesh ? b : a;
-						if (cutEnd.id < 0)
-							cutEnd.id = newOct(cutEnd.q, cutEnd.mi, cutEnd.pe);
+						if (cutEnd.id < 0) {
+							OctOrigin og;
+							og.kind = OctOrigin::LateNew;
+							og.axis = axis;
+							cutEnd.id = newOct(cutEnd.q, cutEnd.mi, cutEnd.pe, og);
+						}
 						MixCutKey ck{meshEnd.vh.idx(), cutEnd.id, axis};
 						auto it = mixCutCache.find(ck);
 						if (it != mixCutCache.end()) {
 							q.id = it->second;
 							orFlags(q.id, q.mi, q.pe);
 						} else {
-							q.id = newOct(q.q, q.mi, q.pe);
+							OctOrigin og;
+							og.kind = OctOrigin::MixCut;
+							og.a = ck.meshIdx;
+							og.b = ck.octId;
+							og.axis = axis;
+							q.id = newOct(q.q, q.mi, q.pe, og);
 							mixCutCache.emplace(ck, q.id);
 						}
 					}
@@ -491,8 +910,11 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			if (v.id < 0) {
 				if (v.fromMesh)
 					v.id = origOct(v.vh, v.q, v.mi, v.pe);
-				else
-					v.id = newOct(v.q, v.mi, v.pe);
+				else {
+					OctOrigin og;
+					og.kind = OctOrigin::LateNew;
+					v.id = newOct(v.q, v.mi, v.pe, og);
+				}
 			}
 		}
 		for (std::size_t i = 1; i + 1 < poly.size(); ++i) {
@@ -503,12 +925,60 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	}
 
 	// Diagonal flags for Oh (x=y, y=z); Eighth leaves them false.
+	// Cubic48: same period+axis-mirror two-phase, then diagonal clip below.
 	std::vector<std::array<bool, 2>> onDiag(oct.size(), std::array<bool, 2>{{false, false}});
 
-	std::cerr << "[sym] octant: v=" << oct.size() << " f=" << octFaces.size()
+	std::cerr << "[sym] mirror-clip [c,L]^3: v=" << oct.size() << " f=" << octFaces.size()
 			  << " meshCuts=" << meshCutCache.size() << " octCuts=" << octCutCache.size()
 			  << " mixCuts=" << mixCutCache.size() << " cross=" << crossCount
-			  << " keep=" << keepCount << "\n";
+			  << " keep=" << keepCount << " peFaceKeepSign=1\n";
+
+	// Exact-duplicate oct positions (no eps): report provenance — pe-corner split root cause.
+	{
+		const char *kindName[] = {"OrigMesh", "MeshCut", "OctCut", "MixCut", "LateNew"};
+		std::map<std::array<double, 3>, std::vector<int>> byPos;
+		for (int i = 0; i < static_cast<int>(oct.size()); ++i) {
+			const auto &q = oct[static_cast<std::size_t>(i)];
+			byPos[{q[0], q[1], q[2]}].push_back(i);
+		}
+		int nDupGroups = 0, nDupVerts = 0;
+		for (const auto &kv : byPos) {
+			if (kv.second.size() < 2)
+				continue;
+			++nDupGroups;
+			nDupVerts += static_cast<int>(kv.second.size());
+			if (nDupGroups > 24)
+				continue;
+			std::cerr << "[sym] oct-dup group n=" << kv.second.size() << " q=(" << kv.first[0]
+					  << "," << kv.first[1] << "," << kv.first[2] << ")\n";
+			for (int id : kv.second) {
+				const auto &og = octOrigin[static_cast<std::size_t>(id)];
+				const auto &pe = onPeriodic[static_cast<std::size_t>(id)];
+				const auto &mi = onMirror[static_cast<std::size_t>(id)];
+				std::cerr << "[sym]   oct=" << id << " kind=" << kindName[og.kind]
+						  << " a=" << og.a << " b=" << og.b << " axis=" << og.axis
+						  << " meshFace=" << og.meshFace << " meshIdx=" << og.meshIdx
+						  << " pe=(" << pe[0] << pe[1] << pe[2] << ") mi=(" << mi[0] << mi[1]
+						  << mi[2] << ")";
+				if (og.kind == OctOrigin::OrigMesh && og.meshIdx >= 0) {
+					PeriodicTriMesh::VertexHandle vh(og.meshIdx);
+					if (vh.is_valid() && og.meshIdx <= maxVIdx &&
+						!mesh.status(vh).deleted()) {
+						const Eigen::Vector3d wp = toEig(mesh.point(vh));
+						std::uint16_t Lb = 0;
+						if (useLockProp)
+							Lb = mesh.property(inLockProp, vh);
+						std::cerr << " meshWorld=(" << wp[0] << "," << wp[1] << "," << wp[2]
+								  << ") lock=0x" << std::hex << Lb << std::dec;
+					}
+				}
+				std::cerr << "\n";
+			}
+		}
+		if (nDupGroups > 0)
+			std::cerr << "[sym] oct-dup summary groups=" << nDupGroups
+					  << " verts=" << nDupVerts << "\n";
+	}
 
 	// ---- 1b. Oh: further cut by diagonal mirrors to 0 <= x <= y <= z (centred).
 	if (mode == OrthoSymmetryMode::Cubic48) {
@@ -646,7 +1116,12 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 							orFlags(qv.id, qv.mi, qv.pe);
 							orDiag(qv.id, qv.di);
 						} else {
-							qv.id = newOct(qv.q, qv.mi, qv.pe);
+							OctOrigin og;
+							og.kind = OctOrigin::OctCut;
+							og.a = ck.lo;
+							og.b = ck.hi;
+							og.axis = plane;
+							qv.id = newOct(qv.q, qv.mi, qv.pe, og);
 							onDiag.push_back(qv.di);
 							forceDiag(qv.id);
 							diagCutCache.emplace(ck, qv.id);
@@ -684,7 +1159,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	// collapse a triangle onto the intersection line; orbiting that scrap creates
 	// disconnected ribbons (χ=+2 islands) while total χ stays unchanged.
 	{
-		constexpr double kMinDomainArea = 1e-12;
 		std::vector<std::array<int, 3>> kept;
 		kept.reserve(octFaces.size());
 		int degenerateSkipped = 0;
@@ -692,7 +1166,7 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			const double a = triArea(oct[static_cast<std::size_t>(f[0])],
 									 oct[static_cast<std::size_t>(f[1])],
 									 oct[static_cast<std::size_t>(f[2])]);
-			if (a < kMinDomainArea) {
+			if (a <= 1e-14) {
 				++degenerateSkipped;
 				continue;
 			}
@@ -703,6 +1177,9 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					  << " near-zero-area domain faces before orbit\n";
 		octFaces.swap(kept);
 	}
+
+	// pe/mi membership is carried by inheritedSymLocks through remesh → rebuild.
+	// Do not invent pe from open-silhouette / face majority after the fact.
 	double domainArea = 0.0;
 	for (const auto &f : octFaces)
 		domainArea += triArea(oct[static_cast<std::size_t>(f[0])],
@@ -734,16 +1211,399 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			fh << "f " << (f[0] + 1) << " " << (f[1] + 1) << " " << (f[2] + 1) << "\n";
 	}
 
+	// Fast probe dumps (splitUnitCell + octant). Env XTPMS_OCTANT_PROBE=1.
+	// Early-return (skip orbit) only when TRACE_PE499 is unset — TRACE needs full weld.
+	if (std::getenv("XTPMS_OCTANT_PROBE")) {
+		// 1) Area breakdown: post-split open cell vs domain×8; pe / mi / overhang buckets.
+		double inputArea = 0.0;
+		for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+			auto fv = mesh.cfv_iter(*fit);
+			Eigen::Vector3d a = toEig(mesh.point(*fv)); ++fv;
+			Eigen::Vector3d b = toEig(mesh.point(*fv)); ++fv;
+			Eigen::Vector3d cc = toEig(mesh.point(*fv));
+			inputArea += 0.5 * (b - a).cross(cc - a).norm();
+		}
+		double areaPe = 0, areaMi = 0, areaOver = 0, areaInterior = 0;
+		int nPe = 0, nMi = 0, nOver = 0, nInterior = 0;
+		for (const auto &f : octFaces) {
+			const Eigen::Vector3d &qa = oct[static_cast<std::size_t>(f[0])];
+			const Eigen::Vector3d &qb = oct[static_cast<std::size_t>(f[1])];
+			const Eigen::Vector3d &qc = oct[static_cast<std::size_t>(f[2])];
+			const double atri = 0.5 * (qb - qa).cross(qc - qa).norm();
+			bool pe = false, mi = false, over = false;
+			for (int k = 0; k < 3; ++k) {
+				const int id = f[static_cast<std::size_t>(k)];
+				const auto &ppe = onPeriodic[static_cast<std::size_t>(id)];
+				const auto &pmi = onMirror[static_cast<std::size_t>(id)];
+				if (ppe[0] || ppe[1] || ppe[2])
+					pe = true;
+				if (pmi[0] || pmi[1] || pmi[2])
+					mi = true;
+				// Overhang past period L: world = q+c > period (from skip −L pe@L faces).
+				const Eigen::Vector3d w = oct[static_cast<std::size_t>(id)] + c;
+				for (int ax = 0; ax < 3; ++ax)
+					if (w[ax] > period[ax] + 1e-8)
+						over = true;
+			}
+			if (over) {
+				areaOver += atri;
+				++nOver;
+			} else if (pe) {
+				areaPe += atri;
+				++nPe;
+			} else if (mi) {
+				areaMi += atri;
+				++nMi;
+			} else {
+				areaInterior += atri;
+				++nInterior;
+			}
+		}
+		const double excess = domainArea * 8 - inputArea;
+		std::cerr << "[octant-probe] domainArea=" << domainArea
+				  << " domainArea*8=" << (domainArea * 8)
+				  << " postSplitOpenArea=" << inputArea
+				  << " ratio(domain*8/open)=" << ((inputArea > 0) ? (domainArea * 8 / inputArea) : 0.0)
+				  << " excess=" << excess
+				  << " domainFaces=" << octFaces.size() << " domainVerts=" << oct.size() << "\n";
+		std::cerr << "[octant-probe] areaBuckets: peTouch n=" << nPe << " a=" << areaPe
+				  << " | miTouch(no pe) n=" << nMi << " a=" << areaMi
+				  << " | overhangPastL n=" << nOver << " a=" << areaOver
+				  << " | interior n=" << nInterior << " a=" << areaInterior
+				  << " | overhang*8=" << (areaOver * 8) << " (vs excess " << excess << ")\n";
+		// Deficit vs |ratio-1|<1e-6: open faces wholly in [0,c) (lost to FD) vs
+		// domain pe stubs that 8-copy would double-count on pe planes.
+		double openLow = 0, openPe0 = 0, openPeL = 0, openCrossC = 0;
+		double openPe0Only = 0, clipKeepSum = 0, clipLostSum = 0;
+		int nLow = 0, nPe0 = 0, nPeL = 0, nCrossC = 0, nPe0Only = 0;
+		struct DefFace {
+			int id[3];
+			double openA = 0, keepA = 0, lostA = 0;
+			bool pe0 = false, peL = false, allLow = false, crossC = false;
+			bool touch499orbit = false;
+		};
+		std::vector<DefFace> defFaces;
+		auto clipKeepArea = [&](const Eigen::Vector3d pIn[3]) -> double {
+			// Area of triangle kept by q=world-c >= 0 on all axes (FD [c,L]).
+			std::vector<Eigen::Vector3d> poly = {pIn[0], pIn[1], pIn[2]};
+			for (int axis = 0; axis < 3; ++axis) {
+				std::vector<Eigen::Vector3d> out;
+				for (std::size_t i = 0; i < poly.size(); ++i) {
+					const Eigen::Vector3d &a = poly[i];
+					const Eigen::Vector3d &b = poly[(i + 1) % poly.size()];
+					const double da = a[axis] - c[axis], db = b[axis] - c[axis];
+					if (da >= 0.0)
+						out.push_back(a);
+					if ((da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0)) {
+						const double t = da / (da - db);
+						Eigen::Vector3d q = a + t * (b - a);
+						q[axis] = c[axis];
+						out.push_back(q);
+					}
+				}
+				poly.swap(out);
+				if (poly.size() < 3)
+					return 0.0;
+			}
+			double area = 0.0;
+			for (std::size_t i = 1; i + 1 < poly.size(); ++i)
+				area += 0.5 * (poly[i] - poly[0]).cross(poly[i + 1] - poly[0]).norm();
+			return area;
+		};
+		for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+			Eigen::Vector3d p[3];
+			int ids[3] = {-1, -1, -1};
+			int k = 0;
+			bool pe0 = false, peL = false;
+			double amin[3] = {1e300, 1e300, 1e300}, amax[3] = {-1e300, -1e300, -1e300};
+			for (auto vh : mesh.fv_range(*fit)) {
+				p[k] = toEig(mesh.point(vh));
+				ids[k] = vh.idx();
+				std::uint16_t Lb = 0;
+				if (useLockProp && vh.is_valid())
+					Lb = mesh.property(inLockProp, vh);
+				for (int a = 0; a < 3; ++a) {
+					amin[a] = std::min(amin[a], p[k][a]);
+					amax[a] = std::max(amax[a], p[k][a]);
+					if ((Lb & static_cast<std::uint16_t>(0x008 << a)) && p[k][a] == 0.0)
+						pe0 = true;
+					if ((Lb & static_cast<std::uint16_t>(0x008 << a)) && p[k][a] == period[a])
+						peL = true;
+				}
+				++k;
+			}
+			if (k != 3)
+				continue;
+			const double atri = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).norm();
+			bool allLow = true, crossC = false;
+			for (int a = 0; a < 3; ++a) {
+				if (amax[a] >= c[a])
+					allLow = false;
+				if (amin[a] < c[a] && amax[a] > c[a])
+					crossC = true;
+			}
+			const double keepA = clipKeepArea(p);
+			const double lostA = atri - keepA;
+			clipKeepSum += keepA;
+			clipLostSum += lostA;
+			if (allLow) {
+				openLow += atri;
+				++nLow;
+			}
+			if (crossC) {
+				openCrossC += atri;
+				++nCrossC;
+			}
+			if (pe0) {
+				openPe0 += atri;
+				++nPe0;
+			}
+			if (peL) {
+				openPeL += atri;
+				++nPeL;
+			}
+			if (pe0 && !peL) {
+				openPe0Only += atri;
+				++nPe0Only;
+			}
+			bool touch499orbit = false;
+			for (int t = 0; t < 3; ++t) {
+				const int id = ids[t];
+				if (id == 496 || id == 497 || id == 498 || id == 499)
+					touch499orbit = true;
+				// pe@0 images of 499 created in Phase2 land at other idxs; mark via coords.
+				if (std::abs(p[t][0] - 0.859992) < 1e-4 && std::abs(p[t][1] - 0.994985) < 1e-4 &&
+					(std::abs(p[t][2] - 0.0) < 1e-8 || std::abs(p[t][2] - period[2]) < 1e-8))
+					touch499orbit = true;
+			}
+			if (lostA > 1e-12 || (pe0 && !peL) || touch499orbit) {
+				DefFace df;
+				df.id[0] = ids[0];
+				df.id[1] = ids[1];
+				df.id[2] = ids[2];
+				df.openA = atri;
+				df.keepA = keepA;
+				df.lostA = lostA;
+				df.pe0 = pe0;
+				df.peL = peL;
+				df.allLow = allLow;
+				df.crossC = crossC;
+				df.touch499orbit = touch499orbit;
+				defFaces.push_back(df);
+			}
+		}
+		std::cerr << "[octant-probe] openSplit: allBelowC n=" << nLow << " a=" << openLow
+				  << " | crossC n=" << nCrossC << " a=" << openCrossC
+				  << " | pe0Touch n=" << nPe0 << " a=" << openPe0
+				  << " | peLTouch n=" << nPeL << " a=" << openPeL
+				  << " | pe0Only n=" << nPe0Only << " a=" << openPe0Only
+				  << " | deficit(open-domain*8)=" << (-excess)
+				  << " | pe0-peL areaDelta=" << (openPe0 - openPeL) << "\n";
+		std::cerr << "[octant-probe] clipCheck: keepSum=" << clipKeepSum
+				  << " lostSum=" << clipLostSum << " domainArea=" << domainArea
+				  << " keep-domain=" << (clipKeepSum - domainArea)
+				  << " | 1-ratio=" << (1.0 - ((inputArea > 0) ? (domainArea * 8 / inputArea) : 0.0))
+				  << "\n";
+		// Rank faces by area lost to [c,L] clip; these are the deficit sources if
+		// their mirror images are not already represented in the FD.
+		std::sort(defFaces.begin(), defFaces.end(),
+				  [](const DefFace &a, const DefFace &b) { return a.lostA > b.lostA; });
+		const int nDump = std::min(static_cast<int>(defFaces.size()), 25);
+		std::cerr << "[octant-probe] deficitFaces top" << nDump << " by lostA (open-keep):\n";
+		for (int i = 0; i < nDump; ++i) {
+			const auto &df = defFaces[static_cast<std::size_t>(i)];
+			std::cerr << "  [" << i << "] ids=(" << df.id[0] << "," << df.id[1] << "," << df.id[2]
+					  << ") open=" << df.openA << " keep=" << df.keepA << " lost=" << df.lostA
+					  << " pe0=" << (df.pe0 ? 1 : 0) << " peL=" << (df.peL ? 1 : 0)
+					  << " allLow=" << (df.allLow ? 1 : 0) << " crossC=" << (df.crossC ? 1 : 0)
+					  << " star499=" << (df.touch499orbit ? 1 : 0) << "\n";
+		}
+		double star499Open = 0, star499Keep = 0, star499Lost = 0;
+		int nStar499 = 0;
+		for (const auto &df : defFaces) {
+			if (!df.touch499orbit)
+				continue;
+			star499Open += df.openA;
+			star499Keep += df.keepA;
+			star499Lost += df.lostA;
+			++nStar499;
+			std::cerr << "[octant-probe] star499face ids=(" << df.id[0] << "," << df.id[1] << ","
+					  << df.id[2] << ") open=" << df.openA << " keep=" << df.keepA
+					  << " lost=" << df.lostA << " pe0=" << (df.pe0 ? 1 : 0)
+					  << " peL=" << (df.peL ? 1 : 0) << " allLow=" << (df.allLow ? 1 : 0) << "\n";
+		}
+		std::cerr << "[octant-probe] star499sum n=" << nStar499 << " open=" << star499Open
+				  << " keep=" << star499Keep << " lost=" << star499Lost << "\n";
+		// 2) Locate input vert 499 via meshToOct (the topological map, not coords).
+		auto countFans = [&](int v) -> std::pair<int, int> {
+			std::vector<int> incs;
+			for (int fi = 0; fi < static_cast<int>(octFaces.size()); ++fi) {
+				const auto &f = octFaces[static_cast<std::size_t>(fi)];
+				if (f[0] == v || f[1] == v || f[2] == v)
+					incs.push_back(fi);
+			}
+			std::unordered_map<int, std::vector<int>> spoke;
+			std::vector<int> cFace;
+			for (int fi : incs) {
+				const auto &f = octFaces[static_cast<std::size_t>(fi)];
+				int loc = -1;
+				for (int k = 0; k < 3; ++k)
+					if (f[static_cast<std::size_t>(k)] == v)
+						loc = k;
+				if (loc < 0)
+					continue;
+				const int slot = static_cast<int>(cFace.size());
+				cFace.push_back(fi);
+				spoke[f[static_cast<std::size_t>((loc + 1) % 3)]].push_back(slot);
+				spoke[f[static_cast<std::size_t>((loc + 2) % 3)]].push_back(slot);
+			}
+			std::vector<std::pair<int, int>> links;
+			for (auto &kv : spoke)
+				if (kv.second.size() == 2)
+					links.push_back({kv.second[0], kv.second[1]});
+			const int nc = static_cast<int>(cFace.size());
+			std::vector<int> comp(static_cast<std::size_t>(nc), -1);
+			int nComp = 0;
+			for (int s = 0; s < nc; ++s) {
+				if (comp[static_cast<std::size_t>(s)] >= 0)
+					continue;
+				std::vector<int> st{s};
+				comp[static_cast<std::size_t>(s)] = nComp;
+				while (!st.empty()) {
+					const int u = st.back();
+					st.pop_back();
+					for (const auto &e : links) {
+						const int o =
+							(e.first == u) ? e.second : (e.second == u ? e.first : -1);
+						if (o >= 0 && comp[static_cast<std::size_t>(o)] < 0) {
+							comp[static_cast<std::size_t>(o)] = nComp;
+							st.push_back(o);
+						}
+					}
+				}
+				++nComp;
+			}
+			return {nComp, nc};
+		};
+		// Try input verts 496–499 (orbit of the target pe_z vert) via meshToOct.
+		for (int iv = 496; iv <= 499; ++iv) {
+			if (iv < 0 || static_cast<std::size_t>(iv) >= meshToOct.size())
+				continue;
+			const int octId = meshToOct[static_cast<std::size_t>(iv)];
+			if (octId < 0) {
+				std::cerr << "[octant-probe] inputVert=" << iv << " meshToOct=-1 (outside domain)\n";
+				continue;
+			}
+			const auto fans = countFans(octId);
+			const Eigen::Vector3d w = oct[static_cast<std::size_t>(octId)] + c;
+			std::cerr << "[octant-probe] inputVert=" << iv << " octId=" << octId
+					  << " world=(" << w[0] << "," << w[1] << "," << w[2] << ")"
+					  << " fans=" << fans.first << " faces=" << fans.second
+					  << " pe=(" << onPeriodic[static_cast<std::size_t>(octId)][0]
+					  << onPeriodic[static_cast<std::size_t>(octId)][1]
+					  << onPeriodic[static_cast<std::size_t>(octId)][2] << ")\n";
+		}
+		// 3) duplicate domain faces
+		std::map<std::array<int, 3>, int> faceCount;
+		int dupFaces = 0;
+		for (auto f : octFaces) {
+			std::sort(f.begin(), f.end());
+			if (++faceCount[f] == 2)
+				++dupFaces;
+		}
+		std::cerr << "[octant-probe] duplicateDomainFaces=" << dupFaces << "\n";
+
+		if (std::getenv("XTPMS_TRACE_PE499")) {
+			// Post-split export mesh fate: faces touching pe_z@L (or meshToOct sources).
+			int peLfaces = 0, pe0faces = 0, peLareaKept = 0;
+			double area0 = 0, areaL = 0;
+			for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+				bool touchPeZ = false;
+				double zmin = 1e9, zmax = -1e9;
+				Eigen::Vector3d a, b, cc;
+				int k = 0;
+				for (auto vh : mesh.fv_range(*fit)) {
+					const auto p = toEig(mesh.point(vh));
+					zmin = std::min(zmin, p[2]);
+					zmax = std::max(zmax, p[2]);
+					if (k == 0)
+						a = p;
+					else if (k == 1)
+						b = p;
+					else
+						cc = p;
+					++k;
+					std::uint16_t Lb = 0;
+					if (useLockProp && vh.is_valid())
+						Lb = mesh.property(inLockProp, vh);
+					if ((Lb & 0x020) && std::abs(p[2] - period[2]) <= 1e-4)
+						touchPeZ = true;
+					if ((Lb & 0x020) && std::abs(p[2]) <= 1e-4)
+						touchPeZ = true;
+				}
+				if (!touchPeZ)
+					continue;
+				const double atri = 0.5 * (b - a).cross(cc - a).norm();
+				if (zmax < 0.5) {
+					++pe0faces;
+					area0 += atri;
+				} else if (zmin > 0.5) {
+					++peLfaces;
+					areaL += atri;
+				}
+			}
+			// Domain: how many of meshToOct[496..499] fans survive octant.
+			int domainFansTotal = 0, domainFacesTotal = 0;
+			for (int iv = 496; iv <= 499; ++iv) {
+				if (static_cast<std::size_t>(iv) >= meshToOct.size())
+					continue;
+				const int oid = meshToOct[static_cast<std::size_t>(iv)];
+				if (oid < 0)
+					continue;
+				const auto fr = countFans(oid);
+				domainFansTotal += fr.first;
+				domainFacesTotal += fr.second;
+			}
+			std::cerr << "[trace499] post-split EXPORT peZ faces: zMax<0.5 n=" << pe0faces
+					  << " area=" << area0 << " | zMin>0.5 n=" << peLfaces
+					  << " area=" << areaL
+					  << " (export keeps BOTH; octant drops zMax<0.5)\n";
+			std::cerr << "[trace499] DOMAIN after octant: meshToOct496-499 faces="
+					  << domainFacesTotal << " fansSum=" << domainFansTotal
+					  << " domainArea=" << domainArea << "\n";
+			(void)peLareaKept;
+		}
+
+		if (stats) {
+			stats->domainArea = domainArea;
+			stats->domainFaces = static_cast<int>(octFaces.size());
+		}
+		if (!std::getenv("XTPMS_TRACE_PE499"))
+			return;
+	}
+
 	// ---- 2. Orbit table via signed-permutation group (8 or 48), reduced by stabilizer.
 	const auto group = symmetry_detail::buildGroup(mode);
 	const int nG = static_cast<int>(group.size());
 	auto reduceStab = [&](int i, symmetry_detail::GEl g) {
 		const auto &mi = onMirror[static_cast<std::size_t>(i)];
+		const auto &pe = onPeriodic[static_cast<std::size_t>(i)];
 		const auto &di = onDiag[static_cast<std::size_t>(i)];
 		// Axis mirrors: force the image sign on each mirrored domain axis to +1
 		// (matches classic Eighth reduceMirror; q[a]==0 so the point is unchanged).
 		for (int a = 0; a < 3; ++a) {
 			if (!mi[static_cast<std::size_t>(a)])
+				continue;
+			for (int j = 0; j < 3; ++j)
+				if (g.perm[static_cast<std::size_t>(j)] == a)
+					g.sign[static_cast<std::size_t>(j)] = 1;
+		}
+		// Period faces: same stabilizer reduction as mirrors. Emitting only the +
+		// pe orthant places verts at L; L/0 then becomes a no-op for tagged pe and
+		// cannot leave a 0↔L slit. Multi-axis pe (ridges/corners) folds all pe
+		// axes together — matching periodFold's all-axes force.
+		for (int a = 0; a < 3; ++a) {
+			if (!pe[static_cast<std::size_t>(a)])
 				continue;
 			for (int j = 0; j < 3; ++j)
 				if (g.perm[static_cast<std::size_t>(j)] == a)
@@ -756,9 +1616,9 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			changed = false;
 			auto tryComp = [&](const symmetry_detail::GEl &gen) {
 				auto cand = symmetry_detail::composeGel(g, gen);
-				// Re-apply + sign on mirrored axes after composition.
+				// Re-apply + sign on mirrored / period axes after composition.
 				for (int a = 0; a < 3; ++a) {
-					if (!mi[static_cast<std::size_t>(a)])
+					if (!mi[static_cast<std::size_t>(a)] && !pe[static_cast<std::size_t>(a)])
 						continue;
 					for (int j = 0; j < 3; ++j)
 						if (cand.perm[static_cast<std::size_t>(j)] == a)
@@ -846,15 +1706,21 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		}
 	}
 
-	// Faces entirely in a mirror / diagonal plane — emit only the canonical coset copy.
+	// Faces entirely in a mirror / period / diagonal plane — emit only the canonical
+	// coset copy. Under Eighth pe ≡ mirror: a pe-planar triangle's pe-flip image is the
+	// same three soup verts after reduceStab; emitting both then weldDup-deleting one
+	// left e1 slits (001 iter29). Treat pe like mi here so the flip coset is skipped.
 	auto faceMirrorAxes = [&](const std::array<int, 3> &f) {
 		std::array<bool, 3> plane{{false, false, false}};
 		for (int a = 0; a < 3; ++a) {
-			bool all = true;
-			for (int k = 0; k < 3; ++k)
-				all = all && onMirror[static_cast<std::size_t>(f[static_cast<std::size_t>(k)])]
-									 [static_cast<std::size_t>(a)];
-			plane[static_cast<std::size_t>(a)] = all;
+			bool allMi = true, allPe = true;
+			for (int k = 0; k < 3; ++k) {
+				const std::size_t id =
+					static_cast<std::size_t>(f[static_cast<std::size_t>(k)]);
+				allMi = allMi && onMirror[id][static_cast<std::size_t>(a)];
+				allPe = allPe && onPeriodic[id][static_cast<std::size_t>(a)];
+			}
+			plane[static_cast<std::size_t>(a)] = allMi || allPe;
 		}
 		return plane;
 	};
@@ -871,12 +1737,22 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	};
 
 	std::vector<std::array<int, 3>> faces;
+	// Diagnostic provenance for soup dumps (gi in group[], domain face index in octFaces).
+	struct FaceEmitMeta {
+		int gi = -1;
+		int domainFi = -1;
+		int gid = -1;
+		int det = 0;
+	};
+	std::vector<FaceEmitMeta> faceMeta;
 	faces.reserve(octFaces.size() * static_cast<std::size_t>(nG));
+	faceMeta.reserve(octFaces.size() * static_cast<std::size_t>(nG));
 	int planarSkipped = 0;
 	for (int gi = 0; gi < nG; ++gi) {
 		const auto &g = group[static_cast<std::size_t>(gi)];
 		const int gid = symmetry_detail::encodeGel(g);
-		for (const auto &f : octFaces) {
+		for (int domainFi = 0; domainFi < static_cast<int>(octFaces.size()); ++domainFi) {
+			const auto &f = octFaces[static_cast<std::size_t>(domainFi)];
 			const auto mplane = faceMirrorAxes(f);
 			const auto dplane = faceDiagPlanes(f);
 			bool skip = false;
@@ -918,10 +1794,13 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			if (g.det < 0)
 				std::swap(idx[1], idx[2]);
 			faces.push_back({idx[0], idx[1], idx[2]});
+			faceMeta.push_back({gi, domainFi, gid, g.det});
 		}
 	}
 	if (planarSkipped > 0)
 		std::cerr << "[sym] skipped " << planarSkipped << " planar-face orbit duplicates\n";
+	if (stats)
+		stats->planarSkipped = planarSkipped;
 
 	double orbitArea = 0.0;
 	for (const auto &f : faces)
@@ -938,6 +1817,11 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			  << " |G|=" << nG << " planarSkip=" << planarSkipped << "\n";
 
 	// ---- 3. Orbit-map L↔0 pairing (pairs from vertexOf; no coordinate-key weld).
+	// Snapshot pre-weld soup for failure dumps (XTPMS_SYM_SOUP_DUMP).
+	const std::vector<Eigen::Vector3d> preweldPos = pos;
+	const std::vector<int> preweldOct = posOctant;
+	const std::vector<std::array<int, 3>> preweldFaces = faces;
+	const std::vector<FaceEmitMeta> preweldMeta = faceMeta;
 	{
 		std::vector<int> remap(pos.size());
 		for (std::size_t i = 0; i < pos.size(); ++i)
@@ -953,19 +1837,17 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			if (a != b)
 				remap[static_cast<std::size_t>(std::max(a, b))] = std::min(a, b);
 		};
-		// For a period-face domain vert, folding L→0 is the sign flip on that axis (still in G).
-		auto periodFold = [&](int i, const symmetry_detail::GEl &g) {
+		// Per-axis L/0 fold: multi-axis pe must unite orthants one generator at a time.
+		// Folding all pe signs in one shot still works under union-find when every
+		// orthant exists, but with pe-in-reduceStab some images are already collapsed
+		// — per-axis unite matches the stabilizer generators and seals ridge verts
+		// that carry pe on more than one axis.
+		auto periodFoldAxis = [&](int i, const symmetry_detail::GEl &g, int axis) {
 			symmetry_detail::GEl h = g;
-			const auto &pe = onPeriodic[static_cast<std::size_t>(i)];
-			for (int a = 0; a < 3; ++a) {
-				if (!pe[static_cast<std::size_t>(a)])
-					continue;
-				// Force the output coordinate that displays domain-axis a onto the + side.
-				// Domain axis a appears in output slot j where perm[j]==a; set sign[j]=+1.
-				for (int j = 0; j < 3; ++j)
-					if (h.perm[static_cast<std::size_t>(j)] == a)
-						h.sign[static_cast<std::size_t>(j)] = 1;
-			}
+			// Force the output coordinate that displays domain-axis `axis` onto +.
+			for (int j = 0; j < 3; ++j)
+				if (h.perm[static_cast<std::size_t>(j)] == axis)
+					h.sign[static_cast<std::size_t>(j)] = 1;
 			return reduceStab(i, h);
 		};
 		int orbitPairs = 0;
@@ -978,13 +1860,19 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				const int src =
 					vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(
 						symmetry_detail::encodeGel(g))];
-				const auto folded = periodFold(i, g);
-				const int dst =
-					vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(
-						symmetry_detail::encodeGel(folded))];
-				if (src >= 0 && dst >= 0 && src != dst) {
-					unite(src, dst);
-					++orbitPairs;
+				if (src < 0)
+					continue;
+				for (int a = 0; a < 3; ++a) {
+					if (!pe[static_cast<std::size_t>(a)])
+						continue;
+					const auto folded = periodFoldAxis(i, g, a);
+					const int dst =
+						vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(
+							symmetry_detail::encodeGel(folded))];
+					if (dst >= 0 && src != dst) {
+						unite(src, dst);
+						++orbitPairs;
+					}
 				}
 			}
 		}
@@ -1029,10 +1917,13 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 
 		std::vector<char> used(weldedPos.size(), 0);
 		std::vector<std::array<int, 3>> weldedFaces;
+		std::vector<FaceEmitMeta> weldedMeta;
 		weldedFaces.reserve(faces.size());
+		weldedMeta.reserve(faces.size());
 		std::set<std::array<int, 3>> faceSeen;
 		int weldDup = 0;
-		for (const auto &f : faces) {
+		for (std::size_t fi = 0; fi < faces.size(); ++fi) {
+			const auto &f = faces[fi];
 			int idx[3] = {compact[static_cast<std::size_t>(f[0])],
 						  compact[static_cast<std::size_t>(f[1])],
 						  compact[static_cast<std::size_t>(f[2])]};
@@ -1055,6 +1946,10 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			used[static_cast<std::size_t>(idx[1])] = 1;
 			used[static_cast<std::size_t>(idx[2])] = 1;
 			weldedFaces.push_back({idx[0], idx[1], idx[2]});
+			if (fi < faceMeta.size())
+				weldedMeta.push_back(faceMeta[fi]);
+			else
+				weldedMeta.push_back({});
 		}
 		std::vector<int> usedCompact(weldedPos.size(), -1);
 		std::vector<Eigen::Vector3d> finalPos;
@@ -1093,6 +1988,8 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			stats->weldedArea = weldedArea;
 			stats->weldedFaces = static_cast<int>(weldedFaces.size());
 		}
+		if (stats)
+			stats->weldDupFaces = weldDup;
 		std::cerr << "[sym] orbit L/0 pairs=" << orbitPairs << " verts=" << finalPos.size()
 				  << " faces=" << weldedFaces.size() << " dupFaces=" << weldDup
 				  << " |G|=" << nG << " weldedArea=" << weldedArea << "\n";
@@ -1101,13 +1998,349 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		posSign.swap(finalSign);
 		posPerm.swap(finalPerm);
 		faces.swap(weldedFaces);
+		faceMeta.swap(weldedMeta);
+	}
+
+	if (std::getenv("XTPMS_TRACE_PE499")) {
+		// Ordered soup face rings at welded verts from open-mesh 499 / orbit images.
+		std::vector<int> e1loc(pos.size(), 0);
+		{
+			std::map<std::pair<int, int>, int> ef;
+			for (const auto &f : faces) {
+				for (int e = 0; e < 3; ++e) {
+					int a = f[static_cast<std::size_t>(e)];
+					int b = f[static_cast<std::size_t>((e + 1) % 3)];
+					if (a > b)
+						std::swap(a, b);
+					++ef[{a, b}];
+				}
+			}
+			for (const auto &kv : ef) {
+				if (kv.second != 2) {
+					e1loc[static_cast<std::size_t>(kv.first.first)] += (kv.second == 1);
+					e1loc[static_cast<std::size_t>(kv.first.second)] += (kv.second == 1);
+				}
+			}
+		}
+		auto dumpSoupRing = [&](int vid, const char *tag) {
+			if (vid < 0 || vid >= static_cast<int>(pos.size()))
+				return;
+			std::cerr << "[trace499] SOUP-RING " << tag << " v=" << vid << " world=("
+					  << pos[static_cast<std::size_t>(vid)][0] << ","
+					  << pos[static_cast<std::size_t>(vid)][1] << ","
+					  << pos[static_cast<std::size_t>(vid)][2] << ") e1mark="
+					  << e1loc[static_cast<std::size_t>(vid)] << " faces:";
+			std::vector<int> incident;
+			for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi) {
+				const auto &f = faces[static_cast<std::size_t>(fi)];
+				if (f[0] == vid || f[1] == vid || f[2] == vid)
+					incident.push_back(fi);
+			}
+			const auto &pv = pos[static_cast<std::size_t>(vid)];
+			int peAxis = 2;
+			for (int a = 0; a < 3; ++a) {
+				if (std::abs(pv[a]) <= 1e-8 || std::abs(pv[a] - period[a]) <= 1e-8)
+					peAxis = a;
+			}
+			const int a0 = (peAxis + 1) % 3, a1 = (peAxis + 2) % 3;
+			std::sort(incident.begin(), incident.end(), [&](int ia, int ib) {
+				auto midOpp = [&](int fi) {
+					Eigen::Vector3d m(0, 0, 0);
+					int n = 0;
+					for (int k = 0; k < 3; ++k) {
+						if (faces[static_cast<std::size_t>(fi)][static_cast<std::size_t>(k)] ==
+							vid)
+							continue;
+						m += pos[static_cast<std::size_t>(
+							faces[static_cast<std::size_t>(fi)][static_cast<std::size_t>(k)])];
+						++n;
+					}
+					return n > 0 ? m / double(n) : pv;
+				};
+				const auto ma = midOpp(ia) - pv;
+				const auto mb = midOpp(ib) - pv;
+				return std::atan2(ma[a1], ma[a0]) < std::atan2(mb[a1], mb[a0]);
+			});
+			for (int k = 0; k < static_cast<int>(incident.size()); ++k) {
+				const int fi = incident[static_cast<std::size_t>(k)];
+				const auto &f = faces[static_cast<std::size_t>(fi)];
+				int opp[2] = {-1, -1}, oi = 0;
+				for (int t = 0; t < 3; ++t) {
+					if (f[static_cast<std::size_t>(t)] == vid)
+						continue;
+					if (oi < 2)
+						opp[oi++] = f[static_cast<std::size_t>(t)];
+				}
+				std::cerr << " [" << k << "]f" << fi << "=(" << f[0] << "," << f[1] << ","
+						  << f[2] << ") opp=(" << opp[0] << "," << opp[1] << ") p1=("
+						  << pos[static_cast<std::size_t>(opp[0])][0] << ","
+						  << pos[static_cast<std::size_t>(opp[0])][1] << ","
+						  << pos[static_cast<std::size_t>(opp[0])][2] << ") p2=("
+						  << pos[static_cast<std::size_t>(opp[1])][0] << ","
+						  << pos[static_cast<std::size_t>(opp[1])][1] << ","
+						  << pos[static_cast<std::size_t>(opp[1])][2] << ")";
+			}
+			std::cerr << " | n=" << incident.size() << "\n";
+		};
+		int oct499 = -1;
+		if (499 < static_cast<int>(meshToOct.size()))
+			oct499 = meshToOct[static_cast<std::size_t>(499)];
+		// Map domain oct id → any welded soup vert that came from that octant.
+		std::vector<int> octToSoup(static_cast<std::size_t>(std::max(nPatch_, 1)), -1);
+		for (int i = 0; i < static_cast<int>(posOctant.size()); ++i) {
+			const int oi = posOctant[static_cast<std::size_t>(i)];
+			if (oi >= 0 && oi < nPatch_ && octToSoup[static_cast<std::size_t>(oi)] < 0)
+				octToSoup[static_cast<std::size_t>(oi)] = i;
+		}
+		if (oct499 >= 0 && oct499 < nPatch_ && octToSoup[static_cast<std::size_t>(oct499)] >= 0)
+			dumpSoupRing(octToSoup[static_cast<std::size_t>(oct499)], "welded-of-oct499");
+		else
+			std::cerr << "[trace499] SOUP-RING welded-of-oct499 missing oct499=" << oct499
+					  << "\n";
+		const double tx = 0.859992, ty = 0.994985;
+		int nearN = 0;
+		for (int i = 0; i < static_cast<int>(pos.size()); ++i) {
+			const auto &p = pos[static_cast<std::size_t>(i)];
+			const bool near =
+				std::hypot(p[0] - tx, p[1] - ty) < 1e-3 ||
+				std::hypot(p[0] - tx, p[1] - (ty - period[1])) < 1e-3 ||
+				std::hypot(p[0] - (tx - period[0]), p[1] - ty) < 1e-3 ||
+				std::hypot(p[0] - (tx - period[0]), p[1] - (ty - period[1])) < 1e-3;
+			if (!near)
+				continue;
+			if (oct499 >= 0 && oct499 < nPatch_ &&
+				i == octToSoup[static_cast<std::size_t>(oct499)])
+				continue;
+			if (nearN++ >= 8)
+				break;
+			dumpSoupRing(i, "near499-image");
+		}
 	}
 
 	// ---- 4. Split non-manifold pinches (gyroid nodes under forced mirrors) into
 	// one vertex per link fan so the complex is a manifold OpenMesh can store.
+	//
+	// Eighth: never preemptive-split. An incomplete period L/0 leaves a slit
+	// (edgeFace==1). Vertices on that slit have a disconnected link in the soup
+	// even though the true surface is manifold — the splitter duplicates them,
+	// raising χ (−6→+2) while the slit was the real bug. Disk-split on add_face
+	// still handles rare true pinches. This is not a symptom workaround: the
+	// link test's precondition (closed 2-manifold soup) is false under under-weld.
+	//
+	// Cubic48: keep the pinch split, but if the welded soup is already a closed
+	// combinatorial 2-manifold (every edge has exactly two faces), skip it.
 	int manifoldSplits = 0;
 	{
 		const int nv = static_cast<int>(pos.size());
+		bool closedTwoManifold = !faces.empty();
+		{
+			std::map<std::pair<int, int>, int> edgeFaces;
+			for (const auto &f : faces) {
+				for (int e = 0; e < 3; ++e) {
+					int a = f[static_cast<std::size_t>(e)];
+					int b = f[static_cast<std::size_t>((e + 1) % 3)];
+					if (a > b)
+						std::swap(a, b);
+					++edgeFaces[{a, b}];
+				}
+			}
+			int n1 = 0, n2 = 0, n3 = 0, nGe4 = 0;
+			std::vector<std::pair<int, int>> slitEdges;	  // face count == 1
+			std::vector<std::pair<int, int>> nonManifold; // face count >= 3
+			for (const auto &kv : edgeFaces) {
+				const int c = kv.second;
+				if (c == 1) {
+					++n1;
+					if (slitEdges.size() < 48)
+						slitEdges.push_back(kv.first);
+				} else if (c == 2)
+					++n2;
+				else if (c == 3) {
+					++n3;
+					if (nonManifold.size() < 24)
+						nonManifold.push_back(kv.first);
+				} else {
+					++nGe4;
+					if (nonManifold.size() < 24)
+						nonManifold.push_back(kv.first);
+				}
+				if (c != 2)
+					closedTwoManifold = false;
+			}
+			// Vertex-link guard: e2 alone misses multi-fan pinches (001 iter18: e2-only
+			// soup still had nFans=2 at pe corner from pe@0/pe@L oct-dups). Require a
+			// single disk link at every vertex before calling the soup closed2Manifold.
+			int nMultiFan = 0;
+			if (closedTwoManifold) {
+				const int nvSoup = static_cast<int>(pos.size());
+				std::vector<std::vector<int>> inc(static_cast<std::size_t>(nvSoup));
+				for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi)
+					for (int k = 0; k < 3; ++k)
+						inc[static_cast<std::size_t>(
+								faces[static_cast<std::size_t>(fi)][static_cast<std::size_t>(k)])]
+							.push_back(fi);
+				for (int v = 0; v < nvSoup; ++v) {
+					const auto &incs = inc[static_cast<std::size_t>(v)];
+					if (incs.size() <= 1)
+						continue;
+					std::unordered_map<int, std::vector<int>> spokeCorners;
+					std::vector<std::pair<int, int>> linkEdges;
+					std::vector<int> cornerFace;
+					for (int fi : incs) {
+						const auto &f = faces[static_cast<std::size_t>(fi)];
+						int loc = -1;
+						for (int k = 0; k < 3; ++k)
+							if (f[static_cast<std::size_t>(k)] == v)
+								loc = k;
+						if (loc < 0)
+							continue;
+						const int slot = static_cast<int>(cornerFace.size());
+						cornerFace.push_back(fi);
+						const int a = f[static_cast<std::size_t>((loc + 1) % 3)];
+						const int b = f[static_cast<std::size_t>((loc + 2) % 3)];
+						spokeCorners[a].push_back(slot);
+						spokeCorners[b].push_back(slot);
+					}
+					for (auto &kv : spokeCorners) {
+						if (kv.second.size() == 2)
+							linkEdges.push_back({kv.second[0], kv.second[1]});
+					}
+					const int nc = static_cast<int>(cornerFace.size());
+					std::vector<int> parent(static_cast<std::size_t>(nc));
+					for (int i = 0; i < nc; ++i)
+						parent[static_cast<std::size_t>(i)] = i;
+					std::function<int(int)> find = [&](int x) {
+						return parent[static_cast<std::size_t>(x)] == x
+								   ? x
+								   : parent[static_cast<std::size_t>(x)] =
+										 find(parent[static_cast<std::size_t>(x)]);
+					};
+					auto unite = [&](int a, int b) {
+						a = find(a);
+						b = find(b);
+						if (a != b)
+							parent[static_cast<std::size_t>(a)] = b;
+					};
+					for (const auto &e : linkEdges)
+						unite(e.first, e.second);
+					std::unordered_set<int> roots;
+					for (int i = 0; i < nc; ++i)
+						roots.insert(find(i));
+					if (static_cast<int>(roots.size()) != 1) {
+						++nMultiFan;
+						closedTwoManifold = false;
+					}
+				}
+			}
+			// Soup edge-valence report (topology of the welded orbit before OpenMesh).
+			std::cerr << "[sym] soup-edge valence: e1=" << n1 << " e2=" << n2 << " e3=" << n3
+					  << " e4+=" << nGe4 << " multiFan=" << nMultiFan
+					  << " closed2Manifold=" << (closedTwoManifold ? 1 : 0) << "\n";
+			auto peAxesOf = [&](int vi) {
+				std::array<bool, 3> pe{{false, false, false}};
+				if (vi < 0 || vi >= static_cast<int>(posOctant.size()))
+					return pe;
+				const int oi = posOctant[static_cast<std::size_t>(vi)];
+				if (oi < 0 || oi >= nPatch_)
+					return pe;
+				const auto &p = pos[static_cast<std::size_t>(vi)];
+				const auto &perm = posPerm[static_cast<std::size_t>(vi)];
+				const auto &ope = onPeriodic[static_cast<std::size_t>(oi)];
+				for (int a = 0; a < 3; ++a) {
+					if (!ope[static_cast<std::size_t>(a)])
+						continue;
+					for (int j = 0; j < 3; ++j) {
+						if (perm[static_cast<std::size_t>(j)] != a)
+							continue;
+						// After weld fold, pe verts sit on 0 or L in world slot j.
+						(void)p;
+						pe[static_cast<std::size_t>(a)] = true;
+					}
+				}
+				return pe;
+			};
+			auto worldSide = [&](int vi, int axis) -> int {
+				// +1 at L, -1 at 0, 0 otherwise (domain axis → world via perm).
+				if (vi < 0 || vi >= static_cast<int>(pos.size()))
+					return 0;
+				const auto &p = pos[static_cast<std::size_t>(vi)];
+				const auto &perm = posPerm[static_cast<std::size_t>(vi)];
+				for (int j = 0; j < 3; ++j) {
+					if (perm[static_cast<std::size_t>(j)] != axis)
+						continue;
+					if (std::abs(p[j] - period[j]) <= 1e-8)
+						return 1;
+					if (std::abs(p[j]) <= 1e-8)
+						return -1;
+				}
+				return 0;
+			};
+			int slitBothPe = 0, slitPeMismatch = 0, slitL0Pair = 0;
+			for (const auto &e : slitEdges) {
+				const auto peA = peAxesOf(e.first), peB = peAxesOf(e.second);
+				bool sharedPe = false;
+				bool l0 = false;
+				for (int a = 0; a < 3; ++a) {
+					if (peA[static_cast<std::size_t>(a)] && peB[static_cast<std::size_t>(a)]) {
+						sharedPe = true;
+						const int sA = worldSide(e.first, a), sB = worldSide(e.second, a);
+						if (sA * sB < 0)
+							l0 = true; // one at 0, one at L on same pe axis
+					}
+				}
+				if (sharedPe)
+					++slitBothPe;
+				else
+					++slitPeMismatch;
+				if (l0)
+					++slitL0Pair;
+			}
+			std::cerr << "[sym] soup-slit e1 sample=" << slitEdges.size()
+					  << " bothEndsPe=" << slitBothPe << " peMismatch=" << slitPeMismatch
+					  << " explicitL0ends=" << slitL0Pair
+					  << " nonManifoldSample=" << nonManifold.size() << "\n";
+			// pe-in-reduceStab: each pe domain vert should emit only the + orthant, so
+			// vertexOf[i][g] and vertexOf[i][fold(g,pe)] must already be the same id
+			// (unite is a no-op). Count residual distinct L/0 images — those are the
+			// orbit pairs that pe-stab failed to collapse.
+			int peDistinctL0 = 0, peChecked = 0;
+			for (int i = 0; i < nPatch_; ++i) {
+				const auto &pe = onPeriodic[static_cast<std::size_t>(i)];
+				if (!pe[0] && !pe[1] && !pe[2])
+					continue;
+				for (int gi = 0; gi < nG; ++gi) {
+					const auto &g = group[static_cast<std::size_t>(gi)];
+					const int src =
+						vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(
+							symmetry_detail::encodeGel(g))];
+					if (src < 0)
+						continue;
+					for (int a = 0; a < 3; ++a) {
+						if (!pe[static_cast<std::size_t>(a)])
+							continue;
+						symmetry_detail::GEl h = g;
+						for (int j = 0; j < 3; ++j)
+							if (h.perm[static_cast<std::size_t>(j)] == a)
+								h.sign[static_cast<std::size_t>(j)] = 1;
+						h = reduceStab(i, h);
+						const int dst =
+							vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(
+								symmetry_detail::encodeGel(h))];
+						++peChecked;
+						if (dst >= 0 && src != dst)
+							++peDistinctL0;
+					}
+				}
+			}
+			std::cerr << "[sym] pe-stab residual distinct L/0 images=" << peDistinctL0 << "/"
+					  << peChecked << " (0 means unite already collapsed)\n";
+		}
+		// Eighth: never preemptive pinch-split. Input χ must be preserved; splitting
+		// multi-fan pe verts raises χ (-10→-6). Two fans with e1==0 means wrong
+		// face placement/adjacency from period cut / orbit — fix that, do not split.
+		// Cubic48: skip when already closed 2-manifold.
+		const bool skipManifoldSplit =
+			(mode == OrthoSymmetryMode::Eighth) || closedTwoManifold;
 		std::vector<std::vector<int>> incident(static_cast<std::size_t>(nv));
 		for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi)
 			for (int k = 0; k < 3; ++k)
@@ -1116,7 +2349,11 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					.push_back(fi);
 
 		std::vector<int> faceCornerId(faces.size() * 3, -1);
-		for (int v = 0; v < nv; ++v) {
+		for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi)
+			for (int k = 0; k < 3; ++k)
+				faceCornerId[static_cast<std::size_t>(fi) * 3 + static_cast<std::size_t>(k)] =
+					faces[static_cast<std::size_t>(fi)][static_cast<std::size_t>(k)];
+		for (int v = 0; !skipManifoldSplit && v < nv; ++v) {
 			const auto &incs = incident[static_cast<std::size_t>(v)];
 			if (incs.size() <= 1)
 				continue;
@@ -1141,10 +2378,12 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				spokeCorners[a].push_back(slot);
 				spokeCorners[b].push_back(slot);
 			}
+			// Link adjacency only across manifold spokes (exactly two corners).
+			// Star-connecting size>2 falsely merges fans; size==1 is a boundary spoke.
 			for (auto &kv : spokeCorners) {
 				auto &slots = kv.second;
-				for (std::size_t i = 1; i < slots.size(); ++i)
-					linkEdges.push_back({slots[0], slots[i]});
+				if (slots.size() == 2)
+					linkEdges.push_back({slots[0], slots[1]});
 			}
 			const int nc = static_cast<int>(cornerFace.size());
 			if (nc <= 1)
@@ -1181,7 +2420,127 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 						v;
 				continue;
 			}
-			// Non-manifold: one new vertex per fan (reuse original for component 0).
+			// Diagnose pinch origin before any split: which domain verts / orbit gels
+			// land here, and pe/mi axes — distinguishes over-unite (a) vs ADC pinch (b).
+			{
+				const Eigen::Vector3d &pw = pos[static_cast<std::size_t>(v)];
+				const int oi = posOctant[static_cast<std::size_t>(v)];
+				std::array<bool, 3> mi{{false, false, false}};
+				std::array<bool, 3> pe{{false, false, false}};
+				if (oi >= 0 && oi < nPatch_) {
+					mi = onMirror[static_cast<std::size_t>(oi)];
+					pe = onPeriodic[static_cast<std::size_t>(oi)];
+				}
+				// Distinct welded pos indices that share this world point via same
+				// domain octant gels (post-L/0 vertexOf). Also count how many domain
+				// octants claim this welded id.
+				std::set<int> domainSrc;
+				int gelHits = 0;
+				for (int i = 0; i < nPatch_; ++i) {
+					for (int gid = 0; gid < 48; ++gid) {
+						const int id =
+							vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(gid)];
+						if (id != v)
+							continue;
+						++gelHits;
+						domainSrc.insert(i);
+					}
+				}
+				std::vector<int> fanSizes(static_cast<std::size_t>(nComp), 0);
+				for (int s = 0; s < nc; ++s)
+					++fanSizes[static_cast<std::size_t>(comp[static_cast<std::size_t>(s)])];
+				std::cerr << "[sym] pinch-diag v=" << v << " world=(" << pw[0] << "," << pw[1]
+						  << "," << pw[2] << ") domainOct=" << oi << " nDomainSrc="
+						  << domainSrc.size() << " gelHits=" << gelHits << " nFans=" << nComp
+						  << " incidentFaces=" << nc << " mi=(" << mi[0] << mi[1] << mi[2]
+						  << ") pe=(" << pe[0] << pe[1] << pe[2] << ") fans=";
+				for (int c = 0; c < nComp; ++c)
+					std::cerr << fanSizes[static_cast<std::size_t>(c)]
+							  << (c + 1 < nComp ? "," : "");
+				std::cerr << " domainIds=";
+				int listed = 0;
+				for (int id : domainSrc) {
+					if (listed++ >= 12) {
+						std::cerr << "...";
+						break;
+					}
+					const auto &dmi = onMirror[static_cast<std::size_t>(id)];
+					const auto &dpe = onPeriodic[static_cast<std::size_t>(id)];
+					std::cerr << id << "{mi=" << dmi[0] << dmi[1] << dmi[2] << ",pe=" << dpe[0]
+							  << dpe[1] << dpe[2] << "} ";
+				}
+				std::cerr << "\n";
+				// Classify: multiple domain octants → over-unite across patches (a);
+				// single domain octant with multi-fan → orbit/stab of one patch vert,
+				// check if input already non-manifold separately (b).
+				if (domainSrc.size() > 1)
+					std::cerr << "[sym] pinch-class v=" << v
+							  << " likely=(a) multi-domain-src over-identify\n";
+				else
+					std::cerr << "[sym] pinch-class v=" << v
+							  << " likely=(b-or-stab) single-domain-src multi-fan\n";
+				// Domain star of the unique source octant: already multi-fan in FD?
+				if (domainSrc.size() == 1) {
+					const int src = *domainSrc.begin();
+					std::vector<int> dFaces;
+					for (int fi = 0; fi < static_cast<int>(octFaces.size()); ++fi) {
+						const auto &f = octFaces[static_cast<std::size_t>(fi)];
+						if (f[0] == src || f[1] == src || f[2] == src)
+							dFaces.push_back(fi);
+					}
+					std::unordered_map<int, std::vector<int>> dspoke;
+					std::vector<int> dCornerFace;
+					for (int fi : dFaces) {
+						const auto &f = octFaces[static_cast<std::size_t>(fi)];
+						int loc = -1;
+						for (int k = 0; k < 3; ++k)
+							if (f[static_cast<std::size_t>(k)] == src)
+								loc = k;
+						if (loc < 0)
+							continue;
+						const int slot = static_cast<int>(dCornerFace.size());
+						dCornerFace.push_back(fi);
+						dspoke[f[static_cast<std::size_t>((loc + 1) % 3)]].push_back(slot);
+						dspoke[f[static_cast<std::size_t>((loc + 2) % 3)]].push_back(slot);
+					}
+					std::vector<std::pair<int, int>> dlink;
+					int boundarySpokes = 0;
+					for (auto &kv : dspoke) {
+						if (kv.second.size() == 2)
+							dlink.push_back({kv.second[0], kv.second[1]});
+						else if (kv.second.size() == 1)
+							++boundarySpokes;
+					}
+					const int dnc = static_cast<int>(dCornerFace.size());
+					std::vector<int> dcomp(static_cast<std::size_t>(dnc), -1);
+					int dnComp = 0;
+					for (int s = 0; s < dnc; ++s) {
+						if (dcomp[static_cast<std::size_t>(s)] >= 0)
+							continue;
+						std::vector<int> st{s};
+						dcomp[static_cast<std::size_t>(s)] = dnComp;
+						while (!st.empty()) {
+							const int u = st.back();
+							st.pop_back();
+							for (auto &e : dlink) {
+								const int o =
+									(e.first == u) ? e.second : (e.second == u ? e.first : -1);
+								if (o >= 0 && dcomp[static_cast<std::size_t>(o)] < 0) {
+									dcomp[static_cast<std::size_t>(o)] = dnComp;
+									st.push_back(o);
+								}
+							}
+						}
+						++dnComp;
+					}
+					const auto &q = oct[static_cast<std::size_t>(src)];
+					std::cerr << "[sym] domain-star oct=" << src << " q=(" << q[0] << "," << q[1]
+							  << "," << q[2] << ") nFaces=" << dFaces.size()
+							  << " domainFans=" << dnComp << " boundarySpokes=" << boundarySpokes
+							  << "\n";
+				}
+			}
+			// True pinch (multiple link fans): one new vertex per fan.
 			std::vector<int> rep(static_cast<std::size_t>(nComp), -1);
 			rep[0] = v;
 			for (int c = 1; c < nComp; ++c) {
@@ -1210,6 +2569,14 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	}
 
 	// ---- 5. Build OpenMesh from the (now manifold) soup; disk-split as last resort.
+	// Post-weld soup snapshot (what add_face consumes) for failure dumps.
+	const std::vector<Eigen::Vector3d> postweldPos = pos;
+	const std::vector<int> postweldOct = posOctant;
+	const std::vector<std::array<int, 3>> postweldFaces = faces;
+	const std::vector<FaceEmitMeta> postweldMeta = faceMeta;
+	if (useLockProp)
+		mesh.remove_property(inLockProp);
+
 	mesh.clear();
 	std::vector<PeriodicTriMesh::VertexHandle> vhs;
 	vhs.reserve(pos.size());
@@ -1281,6 +2648,48 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		std::cerr << "[sym] add_face rejected " << rejectedFaces << " / " << faces.size()
 				  << "\n";
 
+	// Diagnostic-only: on assembly failure dump pre-weld (+ post-weld) soup for offline audit.
+	if ((diskSplits > 0 || rejectedFaces > 0) && std::getenv("XTPMS_SYM_SOUP_DUMP")) {
+		const std::string dumpDir = std::getenv("XTPMS_SYM_SOUP_DUMP");
+		auto writeSoup = [&](const std::string &tag, const std::vector<Eigen::Vector3d> &P,
+							 const std::vector<int> &Oct,
+							 const std::vector<std::array<int, 3>> &F,
+							 const std::vector<FaceEmitMeta> &M) {
+			{
+				std::ofstream ofs(dumpDir + "/" + tag + "_pos.txt");
+				ofs << "# i x y z octant\n";
+				for (std::size_t i = 0; i < P.size(); ++i) {
+					const int oi = (i < Oct.size()) ? Oct[i] : -1;
+					ofs << i << " " << P[i][0] << " " << P[i][1] << " " << P[i][2] << " " << oi
+						<< "\n";
+				}
+			}
+			{
+				std::ofstream ofs(dumpDir + "/" + tag + "_faces.txt");
+				ofs << "# fi v0 v1 v2 gi domainFi gid det\n";
+				for (std::size_t fi = 0; fi < F.size(); ++fi) {
+					const auto &f = F[fi];
+					FaceEmitMeta meta{};
+					if (fi < M.size())
+						meta = M[fi];
+					ofs << fi << " " << f[0] << " " << f[1] << " " << f[2] << " " << meta.gi
+						<< " " << meta.domainFi << " " << meta.gid << " " << meta.det << "\n";
+				}
+			}
+			std::cerr << "[sym] wrote " << tag << " soup dump to " << dumpDir << " (nv="
+					  << P.size() << " nf=" << F.size() << ")\n";
+		};
+		writeSoup("preweld", preweldPos, preweldOct, preweldFaces, preweldMeta);
+		writeSoup("postweld", postweldPos, postweldOct, postweldFaces, postweldMeta);
+		{
+			std::ofstream ofs(dumpDir + "/domain_faces.txt");
+			ofs << "# domainFi o0 o1 o2\n";
+			for (std::size_t i = 0; i < octFaces.size(); ++i)
+				ofs << i << " " << octFaces[i][0] << " " << octFaces[i][1] << " "
+					<< octFaces[i][2] << "\n";
+		}
+	}
+
 	// Disk-splits / flipped windings can still leave opposite-winding digons.
 	mesh.removeDuplicateFaces();
 	mesh.removeDegenerateFaces(1e-12);
@@ -1310,6 +2719,22 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	if (unmapped > 0)
 		std::cerr << "[sym] " << unmapped << " vertices were not mapped back onto the domain\n";
 
+	// Snap tagged verts onto c / 0 / L, then write pe/mi locks onto the output mesh so a
+	// subsequent rebuild(rebuild(x)) (or tailorADC warm) can inherit them without an
+	// explicit lock vector — mesh.clear() above dropped any prior v:inSymLock.
+	constrainToPlanes(mesh);
+	{
+		const auto outLocks = exportRemeshLocks();
+		OpenMesh::VPropHandleT<std::uint16_t> outLockProp;
+		if (!mesh.get_property_handle(outLockProp, "v:inSymLock"))
+			mesh.add_property(outLockProp, "v:inSymLock");
+		for (auto vh : mesh.vertices()) {
+			const std::size_t i = static_cast<std::size_t>(vh.idx());
+			mesh.property(outLockProp, vh) =
+				(i < outLocks.size()) ? outLocks[i] : static_cast<std::uint16_t>(0);
+		}
+	}
+
 	{
 		double area = 0.0, maxDiam = 0.0;
 		int bnd = 0;
@@ -1337,6 +2762,33 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			stats->rejected = rejectedFaces;
 			stats->boundaryEdges = bnd;
 			stats->chi = chi;
+		}
+
+		if (bnd > 0) {
+			// Taxonomy of open edges vs period planes (no distance invent of pe — report only).
+			int missingPeNear = 0, notNearPeriod = 0;
+			constexpr double peEps = 1e-5;
+			auto nearPeriod = [&](const Eigen::Vector3d& p) {
+				for (int a = 0; a < 3; ++a)
+					if (std::abs(p[a]) <= peEps || std::abs(p[a] - period[a]) <= peEps)
+						return true;
+				return false;
+			};
+			for (auto eh : mesh.edges()) {
+				if (!mesh.is_boundary(eh))
+					continue;
+				auto he = mesh.halfedge_handle(eh, 0);
+				const Eigen::Vector3d a =
+					toEig(mesh.point(mesh.from_vertex_handle(he)));
+				const Eigen::Vector3d b = toEig(mesh.point(mesh.to_vertex_handle(he)));
+				if (nearPeriod(a) || nearPeriod(b))
+					++missingPeNear;
+				else
+					++notNearPeriod;
+			}
+			std::cerr << "[sym] bnd-taxonomy missingPeNear=" << missingPeNear
+					  << " notNearPeriod=" << notNearPeriod
+					  << " (locksWereLive=" << (useLockProp ? 1 : 0) << ")\n";
 		}
 
 		if (bnd > 0 || rejectedFaces > 0) {

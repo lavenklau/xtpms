@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -1850,8 +1851,37 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 						  static_cast<double>(halfPeriod_[2])};
 	const double L[3] = {2.0 * hp[0], 2.0 * hp[1], 2.0 * hp[2]};
 
+	OpenMesh::VPropHandleT<std::uint16_t> lockProp;
+	const bool haveLock = this->get_property_handle(lockProp, "v:inSymLock");
+	constexpr std::uint16_t kLockPx = 0x008;
+	auto getLock = [&](VertexHandle vh) -> std::uint16_t {
+		return haveLock ? this->property(lockProp, vh) : 0;
+	};
+	auto setLock = [&](VertexHandle vh, std::uint16_t Lbit) {
+		if (haveLock)
+			this->property(lockProp, vh) = Lbit;
+	};
+	const bool tracePe499 = (std::getenv("XTPMS_TRACE_PE499") != nullptr);
+
 	// ── Phase 1: split boundary-crossing edges at periodic boundaries ──
+	// Use wrapVector (not storage-linear) to test 0/L crossings. Skip only when
+	// an endpoint already lies on the plane. Do NOT skip merely because an
+	// adjacent face touches the plane: that dropped the opposite edges of
+	// pe-touching faces (499 star #3/#6: 21063–21069, 21067–21071).
+	//
+	// Pe-edge dual cuts (24901/24907) come from upstream pe-face mirror twin fins
+	// (21093/21095), not from Phase1. No cut-coordinate weld here (float welding;
+	// does not fix χ). Keep CutRec/DUP-CUT diagnostics under XTPMS_TRACE_PHASE2.
 	if (doSplitEdges) {
+		const bool tracePeEdge = (std::getenv("XTPMS_TRACE_PHASE2") != nullptr);
+		struct CutRec {
+			int nv = -1, axis = -1, cutSide = 0, faceAx = -1;
+			int a = -1, b = -1;
+			double p0[3]{}, p1[3]{}, c[3]{};
+			std::uint16_t la = 0, lb = 0;
+		};
+		std::vector<CutRec> peEdgeCuts;
+
 		for (int axis = 0; axis < 3; ++axis) {
 			std::vector<EdgeHandle> toSplit;
 			for (auto e_it = this->edges_begin(); e_it != this->edges_end(); ++e_it) {
@@ -1868,8 +1898,20 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 					continue;
 				if (std::abs(a1) < 1e-5 || std::abs(a1 - L[axis]) < 1e-5)
 					continue;
-				if (a1 < -1e-5 || a1 > L[axis] + 1e-5)
-					toSplit.push_back(*e_it);
+				if (!(a1 < -1e-5 || a1 > L[axis] + 1e-5))
+					continue;
+				if (tracePe499) {
+					const int ia = this->from_vertex_handle(he).idx();
+					const int ib = this->to_vertex_handle(he).idx();
+					const bool hit36 =
+						(ia == 21063 && ib == 21069) || (ia == 21069 && ib == 21063) ||
+						(ia == 21067 && ib == 21071) || (ia == 21071 && ib == 21067);
+					if (hit36)
+						std::cerr << "[trace499] Phase1 QUEUE opposite-edge axis=" << axis
+								  << " a0=" << a0 << " a1=" << a1 << " vFrom=" << ia
+								  << " vTo=" << ib << " (was faceTouchesPlane-skipped)\n";
+				}
+				toSplit.push_back(*e_it);
 			}
 
 			for (auto eh : toSplit) {
@@ -1887,43 +1929,140 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 				if (std::abs(denom) < 1e-15)
 					continue;
 				double t = (cut - a0) / denom;
-				if (t <= 1e-6) {
-					// split point nearly coincides with the from endpoint -> snap from to boundary
-					auto pp = this->point(vFrom);
-					pp[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
-					this->set_point(vFrom, pp);
-				} else if (t >= 1.0 - 1e-6) {
-					// split point nearly coincides with the to endpoint -> snap to to boundary
-					auto pp = this->point(vTo);
-					pp[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
-					this->set_point(vTo, pp);
-				} else {
+				// Never snap a near-endpoint free vert onto 0/L and pe-stamp it (that is
+				// distance snapping; classification is locks + exact 0/L only). Clamp t
+				// into (eps,1-eps) and mint a new cut vertex at the exact plane instead.
+				if (t < 1e-6)
+					t = 1e-6;
+				else if (t > 1.0 - 1e-6)
+					t = 1.0 - 1e-6;
+				{
 					Vec3d c;
 					for (int k = 0; k < 3; ++k)
 						c[k] = static_cast<DefaultTriMesh::Scalar>((1.0 - t) *
 																	   static_cast<double>(p0[k]) +
 																   t * static_cast<double>(p1[k]));
-					// Algebraic cut is exact; float interpolation of the axis component is not
-					// (e.g. 0.999993 instead of L). Force the split plane coordinate.
 					c[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
-					this->split(eh, c);
+					const bool cutAtL = (cut == L[axis]);
+					std::uint16_t Lshare = static_cast<std::uint16_t>(
+						(getLock(vFrom) & getLock(vTo)) | (kLockPx << axis));
+
+					int faceAx = -1;
+					bool faceAtL = false;
+					for (int b = 0; b < 3; ++b) {
+						if (b == axis)
+							continue;
+						const double b0 = static_cast<double>(p0[b]);
+						const double b1 = static_cast<double>(p1[b]);
+						const bool sharedPe =
+							(getLock(vFrom) & getLock(vTo) &
+							 static_cast<std::uint16_t>(kLockPx << b)) != 0;
+						const bool exactFace = (b0 == b1 && (b0 == 0.0 || b0 == L[b]));
+						if (!exactFace && !sharedPe)
+							continue;
+						faceAx = b;
+						faceAtL = exactFace ? (b0 == L[b])
+											: (0.5 * (b0 + b1) >= 0.5 * L[b]);
+						c[b] = static_cast<DefaultTriMesh::Scalar>(faceAtL ? L[b] : 0.0);
+						Lshare = static_cast<std::uint16_t>(Lshare | (kLockPx << b));
+						break;
+					}
+
+					VertexHandle nv = this->split(eh, c);
+					setLock(nv, Lshare);
+
+					int nPe = 0;
+					for (int b = 0; b < 3; ++b) {
+						const double cb = static_cast<double>(c[b]);
+						if (cb == 0.0 || cb == L[b] ||
+							(Lshare & static_cast<std::uint16_t>(kLockPx << b)))
+							++nPe;
+					}
+					if (nPe >= 2 || faceAx >= 0) {
+						CutRec rec;
+						rec.nv = nv.idx();
+						rec.axis = axis;
+						rec.cutSide = cutAtL ? 1 : 0;
+						rec.faceAx = faceAx;
+						rec.a = vFrom.idx();
+						rec.b = vTo.idx();
+						rec.la = getLock(vFrom);
+						rec.lb = getLock(vTo);
+						for (int k = 0; k < 3; ++k) {
+							rec.p0[k] = static_cast<double>(p0[k]);
+							rec.p1[k] = static_cast<double>(p1[k]);
+							rec.c[k] = static_cast<double>(c[k]);
+						}
+						peEdgeCuts.push_back(rec);
+						if (tracePeEdge)
+							std::cerr << "[phase1] CUT nv=" << rec.nv << " axis=" << axis
+									  << " cut=" << (cutAtL ? "L" : "0") << " faceAx="
+									  << faceAx << " edge=(" << rec.a << "," << rec.b
+									  << ") p0=(" << rec.p0[0] << "," << rec.p0[1] << ","
+									  << rec.p0[2] << ") p1=(" << rec.p1[0] << ","
+									  << rec.p1[1] << "," << rec.p1[2] << ") c=("
+									  << rec.c[0] << "," << rec.c[1] << "," << rec.c[2]
+									  << ") lock=(" << std::hex << rec.la << "," << rec.lb
+									  << std::dec << ")\n";
+					}
 				}
 			}
 			periodShift();
+		}
+
+		if (tracePeEdge || !peEdgeCuts.empty()) {
+			int nDupPairs = 0;
+			for (std::size_t i = 0; i < peEdgeCuts.size(); ++i) {
+				for (std::size_t j = i + 1; j < peEdgeCuts.size(); ++j) {
+					const auto &u = peEdgeCuts[i], &v = peEdgeCuts[j];
+					if (u.c[0] != v.c[0] || u.c[1] != v.c[1] || u.c[2] != v.c[2])
+						continue;
+					if (u.nv == v.nv)
+						continue;
+					++nDupPairs;
+					auto twinAxes = [&](const double *pa, const double *pb) {
+						int mask = 0;
+						for (int a = 0; a < 3; ++a) {
+							const double d = pb[a] - pa[a];
+							if (d == L[a] || d == -L[a])
+								mask |= (1 << a);
+						}
+						return mask;
+					};
+					const int t00 = twinAxes(u.p0, v.p0), t01 = twinAxes(u.p0, v.p1);
+					const int t10 = twinAxes(u.p1, v.p0), t11 = twinAxes(u.p1, v.p1);
+					const bool sameEdge = (u.a == v.a && u.b == v.b) ||
+										  (u.a == v.b && u.b == v.a);
+					std::cerr << "[phase1] DUP-CUT c=(" << u.c[0] << "," << u.c[1] << ","
+							  << u.c[2] << ") nvA=" << u.nv << " axisA=" << u.axis
+							  << " edgeA=(" << u.a << "," << u.b << ") nvB=" << v.nv
+							  << " axisB=" << v.axis << " edgeB=(" << v.a << "," << v.b
+							  << ") sameMeshEdge=" << (sameEdge ? 1 : 0)
+							  << " twinMask(p0A vs p0B/p1B)=" << t00 << "/" << t01
+							  << " twinMask(p1A vs p0B/p1B)=" << t10 << "/" << t11
+							  << "\n";
+				}
+			}
+			std::cerr << "[splitUnitCell] phase1 pe-edge cuts=" << peEdgeCuts.size()
+					  << " exact-pos dup-pairs=" << nDupPairs << "\n";
 		}
 		this->garbage_collection();
 	}
 
 	// ── Phase 2: dupPeriodFaces (aligned with minsurf) ──
 	// Unfold periodic-crossing faces by edge, duplicate offset vertices, so all faces lie within
-	// [0, L]
+	// [0, L]. Copies inherit the source vertex's inSymLock (plus pe stamp if they land on 0/L).
 	{
 		const std::size_t nv0 = this->n_vertices();
 		std::vector<std::array<double, 3>> vpos(nv0);
+		std::vector<std::uint16_t> locks0(haveLock ? nv0 : 0, 0);
 		for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it) {
+			const std::size_t i = static_cast<std::size_t>((*v_it).idx());
 			const Vec3d& p = this->point(*v_it);
-			vpos[static_cast<std::size_t>((*v_it).idx())] = {
-				static_cast<double>(p[0]), static_cast<double>(p[1]), static_cast<double>(p[2])};
+			vpos[i] = {static_cast<double>(p[0]), static_cast<double>(p[1]),
+					   static_cast<double>(p[2])};
+			if (haveLock)
+				locks0[i] = getLock(*v_it);
 		}
 		struct F3 {
 			int v[3];
@@ -1940,12 +2079,22 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 			flist.push_back({a, b, c});
 		}
 
-		// Identify duplicated corners by (source vertex, lattice offset). A quantized position
-		// cannot separate two distinct vertices that map to the same torus point, and merging
-		// them collapses a triangle onto itself.
+		// Identify duplicated corners by (source vertex, lattice offset). Distinct (src,off)
+		// keys that land on the same open-cell pe point are a period-sync / canonical-key
+		// bug — do NOT weld by float position here; trace and fix the integer identity.
 		std::map<std::array<int, 4>, int> copyMap;
+		// Diagnostic only: exact landing → first (src,off,newIdx). Never used to merge.
+		// base verts use src=idx, off=(0,0,0), newIdx=idx.
+		std::map<std::array<double, 3>, std::array<int, 5>> landTrace;
+		for (std::size_t i = 0; i < nv0; ++i)
+			landTrace.emplace(vpos[i], std::array<int, 5>{static_cast<int>(i), 0, 0, 0,
+														  static_cast<int>(i)});
+		const bool tracePhase2 = (std::getenv("XTPMS_TRACE_PHASE2") != nullptr);
 
 		std::vector<std::array<double, 3>> extraV;
+		std::vector<int> extraSrc;
+		std::vector<std::array<int, 3>> extraOff;
+		int nLandConflict = 0;
 
 		for (auto& f : flist) {
 			double vnew[3][3];
@@ -1994,32 +2143,91 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 				for (int j = 0; j < 3; ++j) {
 					if (off[j][0] == 0 && off[j][1] == 0 && off[j][2] == 0)
 						continue; // corner stays on its source vertex
-					const std::array<int, 4> key = {f.v[j], off[j][0], off[j][1], off[j][2]};
+					const int src = f.v[j];
+					const std::array<int, 4> key = {src, off[j][0], off[j][1], off[j][2]};
 					auto it = copyMap.find(key);
 					if (it != copyMap.end()) {
 						f.v[j] = it->second;
 					} else {
+						const std::array<double, 3> P = {vnew[j][0], vnew[j][1], vnew[j][2]};
 						int newIdx = static_cast<int>(nv0 + extraV.size());
 						copyMap.emplace(key, newIdx);
-						extraV.push_back({vnew[j][0], vnew[j][1], vnew[j][2]});
+						extraV.push_back(P);
+						extraSrc.push_back(src);
+						extraOff.push_back({off[j][0], off[j][1], off[j][2]});
 						f.v[j] = newIdx;
+						auto lit = landTrace.find(P);
+						if (lit != landTrace.end()) {
+							++nLandConflict;
+							const auto& a = lit->second; // src0,ox,oy,oz,idx
+							const int s0 = a[0];
+							const bool s0ok = s0 >= 0 && static_cast<std::size_t>(s0) < nv0;
+							const bool s1ok = src >= 0 && static_cast<std::size_t>(src) < nv0;
+							std::cerr << "[phase2] LAND-CONFLICT P=(" << P[0] << "," << P[1]
+									  << "," << P[2] << ") first=(src=" << a[0] << " off=("
+									  << a[1] << "," << a[2] << "," << a[3] << ") idx=" << a[4]
+									  << ") second=(src=" << src << " off=(" << off[j][0] << ","
+									  << off[j][1] << "," << off[j][2] << ") idx=" << newIdx
+									  << ")";
+							if (s0ok)
+								std::cerr << " src0Pos=(" << vpos[static_cast<std::size_t>(s0)][0]
+										  << "," << vpos[static_cast<std::size_t>(s0)][1] << ","
+										  << vpos[static_cast<std::size_t>(s0)][2] << ")";
+							if (s1ok)
+								std::cerr << " src1Pos=("
+										  << vpos[static_cast<std::size_t>(src)][0] << ","
+										  << vpos[static_cast<std::size_t>(src)][1] << ","
+										  << vpos[static_cast<std::size_t>(src)][2] << ")";
+							std::cerr << "\n";
+						} else {
+							landTrace.emplace(P, std::array<int, 5>{src, off[j][0], off[j][1],
+																	off[j][2], newIdx});
+						}
+						if (tracePhase2) {
+							std::cerr << "[phase2] copy src=" << src << " off=(" << off[j][0]
+									  << "," << off[j][1] << "," << off[j][2] << ") -> idx="
+									  << newIdx << " P=(" << P[0] << "," << P[1] << "," << P[2]
+									  << ")\n";
+						}
 					}
 				}
 			}
 		}
 
-		// Rebuild mesh
+		// Rebuild mesh; re-attach inSymLock (clear drops vertex properties).
 		this->clear();
+		if (haveLock) {
+			if (!this->get_property_handle(lockProp, "v:inSymLock"))
+				this->add_property(lockProp, "v:inSymLock");
+		}
 		std::vector<VertexHandle> vh;
 		vh.reserve(nv0 + extraV.size());
-		for (std::size_t i = 0; i < nv0; ++i)
+		for (std::size_t i = 0; i < nv0; ++i) {
 			vh.push_back(this->add_vertex(Vec3d(static_cast<DefaultTriMesh::Scalar>(vpos[i][0]),
 												static_cast<DefaultTriMesh::Scalar>(vpos[i][1]),
 												static_cast<DefaultTriMesh::Scalar>(vpos[i][2]))));
-		for (const auto& ev : extraV)
+			if (haveLock)
+				setLock(vh.back(), locks0[i]);
+		}
+		for (std::size_t ei = 0; ei < extraV.size(); ++ei) {
+			const auto& ev = extraV[ei];
 			vh.push_back(this->add_vertex(Vec3d(static_cast<DefaultTriMesh::Scalar>(ev[0]),
 												static_cast<DefaultTriMesh::Scalar>(ev[1]),
 												static_cast<DefaultTriMesh::Scalar>(ev[2]))));
+			if (haveLock) {
+				const int src = extraSrc[ei];
+				std::uint16_t Lb =
+					(src >= 0 && static_cast<std::size_t>(src) < locks0.size())
+						? locks0[static_cast<std::size_t>(src)]
+						: 0;
+				for (int a = 0; a < 3; ++a) {
+					if (std::abs(ev[static_cast<std::size_t>(a)]) <= 1e-12 ||
+						std::abs(ev[static_cast<std::size_t>(a)] - L[a]) <= 1e-12)
+						Lb = static_cast<std::uint16_t>(Lb | (kLockPx << a));
+				}
+				setLock(vh.back(), Lb);
+			}
+		}
 		int skippedDegenerate = 0;
 		for (const auto& f : flist) {
 			// A repeated index would make add_face insert a self-loop edge and corrupt the
@@ -2039,6 +2247,17 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 		if (skippedDegenerate > 0) {
 			std::cerr << "[splitUnitCell] skipped " << skippedDegenerate
 					  << " degenerate face(s) with repeated vertices\n";
+		}
+		if (nLandConflict > 0)
+			std::cerr << "[splitUnitCell] phase2 land-conflicts=" << nLandConflict
+					  << " (distinct src/offset, same open-cell landing)\n";
+		if (haveLock) {
+			int nLocked = 0;
+			for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it)
+				if (getLock(*v_it))
+					++nLocked;
+			std::cerr << "[splitUnitCell] restored inSymLock on " << nLocked << "/"
+					  << this->n_vertices() << " verts (phase1 inherit + phase2 copy)\n";
 		}
 	}
 }

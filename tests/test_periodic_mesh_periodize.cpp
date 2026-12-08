@@ -2343,6 +2343,291 @@ TEST(SymmetryPatch, DumpCylinderRemeshRebuildFailure) {
 	}
 }
 
+// Eighth rebuild must preserve χ/bnd on prerebuild dumps (and on a synthetic period-drift
+// case). Documents the 1_8_fourier_013 failure: incomplete pe tags → L/0 under-weld →
+// false manifold splits raising χ (−6→+2) or leaving bnd>0.
+TEST(SymmetryPatch, EighthRebuildPreservesChiOnPeriodDrift) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	auto mesh = makeClosedSchwarzP(hp, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const int chi0 = eulerChi(mesh);
+	ASSERT_EQ(chi0, -4);
+
+	xtpms::SymmetryPatch sym0;
+	sym0.mode = xtpms::OrthoSymmetryMode::Eighth;
+	sym0.rebuild(mesh);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), chi0);
+
+	// Nudge period-face verts by remesh-scale float noise (≫0 would leave the planeEps
+	// band and is not what plane-lock projection allows). Locks must still force pe.
+	int nudged = 0;
+	for (auto vh : mesh.vertices()) {
+		Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		bool onPer = false;
+		for (int a = 0; a < 3; ++a) {
+			if (std::abs(p[a]) <= 1e-8 || std::abs(p[a] - period[a]) <= 1e-8)
+				onPer = true;
+		}
+		if (!onPer)
+			continue;
+		for (int a = 0; a < 3; ++a) {
+			if (std::abs(p[a]) <= 1e-8)
+				p[a] = 5e-6;
+			else if (std::abs(p[a] - period[a]) <= 1e-8)
+				p[a] = period[a] - 5e-6;
+		}
+		mesh.set_point(vh, xtpms::toOM(p));
+		++nudged;
+	}
+	ASSERT_GT(nudged, 0);
+
+	// Locks captured before the nudge (online remesh write-back analogue).
+	const auto locks = sym0.exportRemeshLocks();
+	ASSERT_EQ(locks.size(), mesh.n_vertices());
+	int multiPe = 0;
+	for (auto L : locks) {
+		int nP = 0;
+		for (int a = 0; a < 3; ++a)
+			if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockPx << a))
+				++nP;
+		if (nP >= 2)
+			++multiPe;
+	}
+	std::cout << "[PeriodDrift] pre-nudge locks nv=" << locks.size()
+			  << " multiAxisPe=" << multiPe << "\n";
+
+	xtpms::PeriodicTriMesh meshGeom = mesh;
+	xtpms::SymmetryPatch symGeom;
+	symGeom.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats stGeom;
+	symGeom.rebuild(meshGeom, &stGeom);
+	std::cout << "[PeriodDrift] geometry-rebuild after nudge bnd="
+			  << countBoundaryEdges(meshGeom) << " chi=" << eulerChi(meshGeom) << "\n";
+
+	xtpms::SymmetryPatch sym1;
+	sym1.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st;
+	sym1.rebuild(mesh, &st, &locks);
+	EXPECT_EQ(countBoundaryEdges(mesh), 0) << "Eighth rebuild must close after period drift (with locks)";
+	EXPECT_EQ(eulerChi(mesh), chi0) << "Eighth rebuild must preserve χ after period drift (with locks)";
+	EXPECT_EQ(st.rejected, 0);
+}
+
+// rebuild(rebuild(x)) must be idempotent on an already-closed symmetric cell:
+// same χ, bnd==0. Covers the 001 seed abort where discovery warm.rebuild closed
+// the cell, then tailorADC's initial symmetrize rebuilt again without pe/mi locks
+// and opened (bnd=3816, χ −10→−12).
+TEST(SymmetryPatch, EighthRebuildIdempotentOnClosedCell) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto mesh = makeClosedSchwarzP(hp, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const int chiSeed = eulerChi(mesh);
+	ASSERT_EQ(chiSeed, -4);
+
+	xtpms::SymmetryPatch sym0;
+	sym0.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st0;
+	sym0.rebuild(mesh, &st0);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0) << "first rebuild must close";
+	ASSERT_EQ(eulerChi(mesh), chiSeed);
+	const int nv1 = static_cast<int>(mesh.n_vertices());
+	const int nf1 = static_cast<int>(mesh.n_faces());
+	const int chi1 = eulerChi(mesh);
+	const auto locks = sym0.exportRemeshLocks();
+	ASSERT_EQ(static_cast<int>(locks.size()), nv1);
+	int nPe = 0, nMi = 0;
+	for (auto L : locks) {
+		if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockPx | xtpms::kSymLockPy |
+												   xtpms::kSymLockPz))
+			++nPe;
+		if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockCx | xtpms::kSymLockCy |
+												   xtpms::kSymLockCz))
+			++nMi;
+	}
+	ASSERT_GT(nPe, 0) << "closed Eighth cell must tag period-face verts";
+	ASSERT_GT(nMi, 0) << "closed Eighth cell must tag mirror-plane verts";
+	std::cout << "[idempotent] after1 nv=" << nv1 << " nf=" << nf1 << " chi=" << chi1
+			  << " peTagged=" << nPe << " miTagged=" << nMi << "\n";
+
+	// (A) Explicit lock handoff — tailorADC / remesh path.
+	{
+		xtpms::PeriodicTriMesh m = mesh;
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(m, &st, &locks);
+		EXPECT_EQ(countBoundaryEdges(m), 0) << "lock-handoff second rebuild must stay closed";
+		EXPECT_EQ(eulerChi(m), chi1) << "lock-handoff second rebuild must preserve χ";
+		EXPECT_EQ(static_cast<int>(m.n_vertices()), nv1);
+		EXPECT_EQ(static_cast<int>(m.n_faces()), nf1);
+		EXPECT_EQ(st.rejected, 0);
+	}
+
+	// (B) Bare rebuild(rebuild(x)) on the same mesh — v:inSymLock written by rebuild #1.
+	{
+		OpenMesh::VPropHandleT<std::uint16_t> prop;
+		ASSERT_TRUE(mesh.get_property_handle(prop, "v:inSymLock"))
+			<< "first rebuild must leave v:inSymLock on the mesh for idempotent re-entry";
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(mesh, &st); // no explicit locks
+		EXPECT_EQ(countBoundaryEdges(mesh), 0) << "bare second rebuild must stay closed";
+		EXPECT_EQ(eulerChi(mesh), chi1) << "bare second rebuild must preserve χ";
+		EXPECT_EQ(static_cast<int>(mesh.n_vertices()), nv1);
+		EXPECT_EQ(static_cast<int>(mesh.n_faces()), nf1);
+		EXPECT_EQ(st.rejected, 0);
+	}
+}
+
+TEST(SymmetryPatch, EighthRebuildPreservesChiOnPrerebuildDumps) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	int chiExpect = -6; // overridden per dump from loaded mesh χ
+	std::vector<std::filesystem::path> dumps;
+	if (const char* dir = std::getenv("XTPMS_EIGHTH_DUMP_DIR")) {
+		for (auto& e : std::filesystem::directory_iterator(dir)) {
+			const auto name = e.path().filename().string();
+			if (e.path().extension() == ".obj" && name.find("prerebuild") != std::string::npos &&
+				name.find("_domain") == std::string::npos)
+				dumps.push_back(e.path());
+		}
+		std::sort(dumps.begin(), dumps.end());
+	}
+	const auto localDir = std::filesystem::path("tests/data/symmetry_eighth");
+	if (dumps.empty() && std::filesystem::exists(localDir)) {
+		for (auto& e : std::filesystem::directory_iterator(localDir)) {
+			if (e.path().extension() == ".obj" &&
+				e.path().filename().string().find("_domain") == std::string::npos)
+				dumps.push_back(e.path());
+		}
+	}
+	if (dumps.empty()) {
+		GTEST_SKIP() << "set XTPMS_EIGHTH_DUMP_DIR or add tests/data/symmetry_eighth/*.obj";
+	}
+
+	auto loadLocks = [](const std::filesystem::path& objPath, std::size_t nv)
+		-> std::vector<std::uint16_t> {
+		const auto lockPath = objPath.parent_path() /
+							  (objPath.stem().string() + "_locks.txt");
+		std::vector<std::uint16_t> locks;
+		std::ifstream in(lockPath);
+		if (!in)
+			return locks;
+		std::string line;
+		while (std::getline(in, line)) {
+			if (line.empty() || line[0] == '#')
+				continue;
+			locks.push_back(static_cast<std::uint16_t>(std::stoul(line)));
+		}
+		if (locks.size() != nv) {
+			std::cout << "[eighth-dump] locks size " << locks.size() << " != nv " << nv
+					  << " for " << lockPath << " — ignoring\n";
+			locks.clear();
+		}
+		return locks;
+	};
+
+	for (const auto& path : dumps) {
+		xtpms::PeriodicTriMesh mesh;
+		ASSERT_TRUE(OpenMesh::IO::read_mesh(mesh, path.string())) << path;
+		mesh.setHalfPeriod(hp);
+		ASSERT_EQ(countBoundaryEdges(mesh), 0) << path;
+		chiExpect = eulerChi(mesh);
+		ASSERT_TRUE(chiExpect == -4 || chiExpect == -6 || chiExpect == -10)
+			<< path << " unexpected chi=" << chiExpect;
+
+		auto locks = loadLocks(path, mesh.n_vertices());
+		const bool haveLocks = !locks.empty();
+		std::cout << "[eighth-dump] " << path.filename().string()
+				  << " nv=" << mesh.n_vertices() << " chi0=" << chiExpect
+				  << (haveLocks ? " WITH locks" : " WITHOUT locks (geometry classify)") << "\n";
+
+		// Classify pe coverage of locks (ridge second axis) when present.
+		if (haveLocks) {
+			int nPe = 0, nMultiPe = 0, nMirrorPe = 0;
+			for (auto L : locks) {
+				int nP = 0, nM = 0;
+				for (int a = 0; a < 3; ++a) {
+					if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockPx << a))
+						++nP;
+					if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockCx << a))
+						++nM;
+				}
+				if (nP)
+					++nPe;
+				if (nP >= 2)
+					++nMultiPe;
+				if (nP && nM)
+					++nMirrorPe;
+			}
+			std::cout << "[eighth-dump] lock peVerts=" << nPe << " multiAxisPe=" << nMultiPe
+					  << " mirror∩period=" << nMirrorPe << "\n";
+		}
+
+		xtpms::PeriodicTriMesh meshGeom = mesh;
+		xtpms::SymmetryPatch symGeom;
+		symGeom.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats stGeom;
+		symGeom.rebuild(meshGeom, &stGeom);
+		const int bndGeom = countBoundaryEdges(meshGeom);
+		const int chiGeom = eulerChi(meshGeom);
+		std::cout << "[eighth-dump] geometry-rebuild bnd=" << bndGeom << " chi=" << chiGeom
+				  << " rejected=" << stGeom.rejected << "\n";
+
+		// Boundary-edge taxonomy on geometry rebuild (iter9: 292 slits).
+		if (bndGeom > 0) {
+			int missingPe = 0, notNearPeriod = 0, complexLikely = 0;
+			constexpr double peEps = 1e-5;
+			auto nearPeriod = [&](const Eigen::Vector3d& p) {
+				for (int a = 0; a < 3; ++a) {
+					if (std::abs(p[a]) <= peEps || std::abs(p[a] - period[a]) <= peEps)
+						return true;
+				}
+				return false;
+			};
+			for (auto eh : meshGeom.edges()) {
+				if (!meshGeom.is_boundary(eh))
+					continue;
+				auto he = meshGeom.halfedge_handle(eh, 0);
+				auto va = meshGeom.from_vertex_handle(he);
+				auto vb = meshGeom.to_vertex_handle(he);
+				const Eigen::Vector3d a = xtpms::toEig(meshGeom.point(va));
+				const Eigen::Vector3d b = xtpms::toEig(meshGeom.point(vb));
+				const bool peA = nearPeriod(a), peB = nearPeriod(b);
+				if (peA || peB)
+					++missingPe;
+				else
+					++notNearPeriod;
+				// Complex-edge leftovers often sit off period after failed add_face / disk-split.
+				if (stGeom.rejected > 0 && !peA && !peB)
+					++complexLikely;
+			}
+			std::cout << "[eighth-dump] bnd-taxonomy missingPeNear=" << missingPe
+					  << " notNearPeriod=" << notNearPeriod
+					  << " complexLikely(off-period,rejected>0)=" << complexLikely
+					  << " rejectedFaces=" << stGeom.rejected << "\n";
+		}
+
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		if (haveLocks)
+			sym.rebuild(mesh, &st, &locks);
+		else
+			sym.rebuild(mesh, &st);
+		EXPECT_EQ(countBoundaryEdges(mesh), 0) << path;
+		EXPECT_EQ(eulerChi(mesh), chiExpect) << path;
+		EXPECT_EQ(st.rejected, 0) << path;
+		EXPECT_EQ(st.boundaryEdges, 0) << path;
+		if (haveLocks) {
+			std::cout << "[eighth-dump] lock-rebuild bnd=" << countBoundaryEdges(mesh)
+					  << " chi=" << eulerChi(mesh) << " rejected=" << st.rejected << "\n";
+		}
+	}
+}
 TEST(SymmetryPatch, Cubic48RebuildClosesPeriodicSeam) {
 	const Vec3d hp(0.5, 0.5, 0.5);
 	auto mesh = makeClosedSchwarzP(hp, 16);
@@ -2482,9 +2767,6 @@ TEST(DelaunayRemesh, GyroidRemeshPreservesClosed) {
 
 	OpenMesh::IO::write_mesh(mesh, "gyroid_after_remesh.obj");
 }
-
-// scale=1 must reproduce pre-002323d defaultRemeshOptions (meanPeriod*0.1, min=10%,
-// adaptEps=1). Struct default adaptiveEps must not leak the old 0.6 sentinel.
 TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
 	const Vec3d hp(0.5, 0.5, 0.5);
 	auto pMesh = makeClosedSchwarzP(hp, 16);
@@ -5041,4 +5323,398 @@ TEST(AsymptoticConductivity, TailorAPAC_Rod3) {
 
 	EXPECT_GT(apac_after, apac_before - 0.01);
 	EXPECT_GT(mesh.n_faces(), 0u);
+}
+
+// Long-split midpoint between a Py-only and a Pz-only endpoint (neither on Py∩Pz,
+// mid in the cell interior) must NOT inherit Py or Pz. Shared locks are empty;
+// neither plane is strictly crossed (an endpoint lies on each), so the mid stays free.
+//
+// This is a lock-rule unit probe, not a closed-manifold remesh soak: a 2-face digon
+// is enough. Default maxEuclideanEdgeFrac (~0.3) would reject the long Py–Pz edge
+// at remesh_input_shift before any split runs — raise the guard for this test only.
+TEST(DelaunayRemesh, LongSplitMidPyPzEndsGetsNoPlaneLock) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	xtpms::PeriodicTriMesh mesh;
+	mesh.setHalfPeriod(Vec3d(0.5, 0.5, 0.5));
+
+	// Edge from Py (y=0) to Pz (z=0); both off the Py∩Pz ridge (x-line at y=z=0).
+	const VH vPy = mesh.add_vertex(Point(0.25, 0.0, 0.40));
+	const VH vPz = mesh.add_vertex(Point(0.25, 0.60, 0.0));
+	const VH vA = mesh.add_vertex(Point(0.85, 0.30, 0.30));
+	const VH vB = mesh.add_vertex(Point(0.05, 0.30, 0.30));
+	ASSERT_TRUE(mesh.add_face(vPy, vPz, vA).is_valid());
+	ASSERT_TRUE(mesh.add_face(vPy, vB, vPz).is_valid());
+	// Digon is intentionally open; remesh may warn on boundary edges.
+
+	std::vector<xtpms::SymPlaneLock> locks(mesh.n_vertices(), 0);
+	locks[static_cast<std::size_t>(vPy.idx())] = xtpms::kSymLockPy;
+	locks[static_cast<std::size_t>(vPz.idx())] = xtpms::kSymLockPz;
+
+	xtpms::RemeshOptions ro;
+	ro.symmetry = xtpms::RemeshSymmetry::Ortho;
+	ro.lockOrthoSymPlanes = true;
+	ro.orthoSymMode = 0;
+	ro.outerIter = 1;
+	ro.innerIter = 1;
+	ro.targetLength = 0.08; // force long-split of |Py–Pz| ≈ 0.67
+	ro.minLength = 0.02;
+	ro.splitRatio = 1.5;
+	ro.collapseRatio = 0.1; // discourage collapse for this probe
+	ro.adaptiveEps = 0.0;
+	ro.maxEuclideanEdgeFracOfMinPeriod = 2.0; // allow long probe edge through input check
+	ro.inheritedSymLocks = locks;
+
+	std::vector<xtpms::SymPlaneLock> outLocks;
+	ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro, &outLocks))
+		<< "probe remesh must run (check maxEuclideanEdgeFrac / lock setup)";
+	ASSERT_EQ(outLocks.size(), mesh.n_vertices());
+
+	// Assert specifically: new interior verts (the long-split mid) carry neither Py nor Pz.
+	int interiorNew = 0;
+	int interiorWithPyOrPz = 0;
+	for (auto vi = mesh.vertices_begin(); vi != mesh.vertices_end(); ++vi) {
+		if (mesh.status(*vi).deleted())
+			continue;
+		const auto p = mesh.point(*vi);
+		const auto L = outLocks[static_cast<std::size_t>(vi->idx())];
+		const bool onPy = std::abs(static_cast<double>(p[1])) <= 1e-8 ||
+						  std::abs(static_cast<double>(p[1]) - 1.0) <= 1e-8;
+		const bool onPz = std::abs(static_cast<double>(p[2])) <= 1e-8 ||
+						  std::abs(static_cast<double>(p[2]) - 1.0) <= 1e-8;
+		if (!onPy)
+			EXPECT_EQ(L & xtpms::kSymLockPy, 0) << "v" << vi->idx() << " p=(" << p << ")";
+		if (!onPz)
+			EXPECT_EQ(L & xtpms::kSymLockPz, 0) << "v" << vi->idx() << " p=(" << p << ")";
+		if (!onPy && !onPz) {
+			++interiorNew;
+			if (L & (xtpms::kSymLockPy | xtpms::kSymLockPz))
+				++interiorWithPyOrPz;
+		}
+	}
+	EXPECT_GT(mesh.n_vertices(), 4u) << "long-split must insert at least one mid";
+	EXPECT_GT(interiorNew, 0) << "need an interior mid to check lock inheritance";
+	EXPECT_EQ(interiorWithPyOrPz, 0) << "interior long-split mid must not inherit Py|Pz";
+}
+
+// Eighth: locked vert must not cross/land on another plane — keep old b (no snap/OR).
+TEST(SymPlaneLock, EighthPeLockedRefuseCrossOtherPeKeepsCoord) {
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	{
+		// pe×pe: continuous cross of z=0 with Py lock.
+		Eigen::Vector3d p0(0.5, 1.0, 0.01);
+		Eigen::Vector3d p1(0.5, 1.0, -0.01);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.01);
+		EXPECT_EQ(L, xtpms::kSymLockPy);
+	}
+	{
+		// pe×pe wrap hop that raw signs miss (0.0007 → 0.9999) but unfold sees.
+		Eigen::Vector3d p0(0.859, 1.0, 0.000727);
+		Eigen::Vector3d p1(0.859, 1.0, 0.999884);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.000727) << "b coord kept; no side swap via wrap";
+		EXPECT_EQ(p1[0], 0.859);
+		EXPECT_EQ(L, xtpms::kSymLockPy) << "must not OR Pz (twins would co-locate)";
+	}
+	{
+		// Exact land on z=0 also refused.
+		Eigen::Vector3d p0(0.5, 1.0, 0.01);
+		Eigen::Vector3d p1(0.5, 1.0, 0.0);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.01);
+	}
+	{
+		// Cubic/Oh48: pe faces are not mirror-equivalent — no refuse.
+		Eigen::Vector3d p0(0.5, 1.0, 0.01);
+		Eigen::Vector3d p1(0.5, 1.0, -0.01);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		EXPECT_FALSE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/false));
+		EXPECT_EQ(p1[2], -0.01);
+	}
+	{
+		// Same-side move: unchanged.
+		Eigen::Vector3d p0(0.5, 1.0, 0.2);
+		Eigen::Vector3d p1(0.5, 1.0, 0.1);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		EXPECT_FALSE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.1);
+	}
+}
+
+// pe×mi / mi×mi / mi×pe — same unfold+sign+keep-old-b contract as pe×pe (014 class).
+// Cut axis must differ from the lock axis (b != a).
+TEST(SymPlaneLock, EighthLockedRefuseCrossOtherPlaneCombos) {
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	const double c = 0.5;
+	{
+		// pe×mi: Py-locked vert crosses Cz (z=c).
+		Eigen::Vector3d p0(0.25, 1.0, c + 0.01);
+		Eigen::Vector3d p1(0.25, 1.0, c - 0.01);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], p0[2]);
+		EXPECT_EQ(L, xtpms::kSymLockPy);
+	}
+	{
+		// mi×mi: Cz-locked vert crosses Cy (014 marks: v14/v16 about y=c).
+		Eigen::Vector3d p0(0.123, c + 0.0001, c);
+		Eigen::Vector3d p1(0.123, c - 0.0001, c);
+		xtpms::SymPlaneLock L = xtpms::kSymLockCz;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], p0[1]);
+		EXPECT_EQ(p1[2], c);
+		EXPECT_EQ(L, xtpms::kSymLockCz);
+	}
+	{
+		// mi×pe: Cz-locked vert crosses Py@0 (other-axis pe).
+		Eigen::Vector3d p0(0.3, 0.01, c);
+		Eigen::Vector3d p1(0.3, -0.01, c);
+		xtpms::SymPlaneLock L = xtpms::kSymLockCz;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.01) << "keep old y; no cross of Py@0";
+		EXPECT_EQ(L, xtpms::kSymLockCz);
+	}
+	{
+		// mi×pe wrap: Cz lock, hop across y=0 via storage near L.
+		Eigen::Vector3d p0(0.3, 0.0005, c);
+		Eigen::Vector3d p1(0.3, 0.9995, c);
+		xtpms::SymPlaneLock L = xtpms::kSymLockCz;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.0005);
+	}
+	{
+		// Free vert crossing Cy: refuse (013/014 class — no free straddle of mi).
+		Eigen::Vector3d p0(0.123, c + 0.01, 0.4);
+		Eigen::Vector3d p1(0.123, c - 0.01, 0.4);
+		xtpms::SymPlaneLock L = 0;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], p0[1]);
+	}
+	{
+		// Free vert wrap-hop across pe@0 (013: 3849 y=+1e-4 → L-eps).
+		Eigen::Vector3d p0(0.987, 0.0001, 0.82);
+		Eigen::Vector3d p1(0.987, 0.9999, 0.82);
+		xtpms::SymPlaneLock L = 0;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.0001) << "free must not wrap across pe";
+	}
+	{
+		// Free same-side move: ok.
+		Eigen::Vector3d p0(0.123, 0.2, 0.4);
+		Eigen::Vector3d p1(0.123, 0.1, 0.4);
+		xtpms::SymPlaneLock L = 0;
+		EXPECT_FALSE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.1);
+	}
+}
+
+// Near-Pz free vert must stay free through Eighth rebuild (no pe-stamp / snap).
+// Reproduces 001 iter29 class: z = 1 - 7e-6 free next to Pz-locked verts.
+TEST(SymmetryPatch, EighthNearPzFreeNotPeTagged) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	const Vec3d hp(0.5, 0.5, 0.5);
+	xtpms::PeriodicTriMesh mesh;
+	mesh.setHalfPeriod(hp);
+
+	// Closed-ish patch in [0,1]^3 with one free vert hugging Pz@L.
+	const VH v0 = mesh.add_vertex(Point(0.6f, 0.6f, 1.0f));   // Pz
+	const VH v1 = mesh.add_vertex(Point(0.7f, 0.6f, 1.0f));   // Pz
+	const VH v2 = mesh.add_vertex(Point(0.65f, 0.7f, 1.0f));  // Pz
+	const VH vFree = mesh.add_vertex(Point(0.65f, 0.65f, 0.999993f)); // near Pz, free
+	const VH vIn = mesh.add_vertex(Point(0.65f, 0.65f, 0.8f)); // interior
+	mesh.add_face(v0, v1, vFree);
+	mesh.add_face(v1, v2, vFree);
+	mesh.add_face(v2, v0, vFree);
+	mesh.add_face(v0, vIn, v1);
+	mesh.add_face(v1, vIn, v2);
+	mesh.add_face(v2, vIn, v0);
+	mesh.add_face(vFree, vIn, v0);
+	mesh.add_face(vFree, v1, vIn);
+	mesh.add_face(vFree, v2, vIn);
+
+	std::vector<std::uint16_t> locks(mesh.n_vertices(), 0);
+	locks[static_cast<std::size_t>(v0.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(v1.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(v2.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(vFree.idx())] = 0;
+	locks[static_cast<std::size_t>(vIn.idx())] = 0;
+
+	const Eigen::Vector3d freeBefore = xtpms::toEig(mesh.point(vFree));
+	ASSERT_GT(freeBefore[2], 0.999);
+	ASSERT_LT(freeBefore[2], 1.0);
+
+	xtpms::SymmetryPatch sym;
+	sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st;
+	sym.rebuild(mesh, &st, &locks);
+
+	const auto outLocks = sym.exportRemeshLocks();
+	ASSERT_EQ(outLocks.size(), mesh.n_vertices());
+
+	// Every rebuilt vert that is not exactly on 0/L must not carry pe on that axis.
+	int nearPzFree = 0;
+	for (auto vh : mesh.vertices()) {
+		if (mesh.status(vh).deleted())
+			continue;
+		const Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		const auto Lbit = outLocks[static_cast<std::size_t>(vh.idx())];
+		for (int a = 0; a < 3; ++a) {
+			const double wa = p[a];
+			const bool exactPe = (wa == 0.0 || wa == 1.0);
+			const bool peBit =
+				(Lbit & static_cast<std::uint16_t>(xtpms::kSymLockPx << a)) != 0;
+			if (!exactPe) {
+				EXPECT_FALSE(peBit) << "v" << vh.idx() << " ax=" << a << " p=" << p.transpose()
+									<< " must not be pe-tagged off-plane";
+				if (a == 2 && wa > 0.999 && wa < 1.0)
+					++nearPzFree;
+			}
+		}
+	}
+	// Rebuild may move/orbit verts; at least confirm no off-plane pe tags (above).
+	(void)nearPzFree;
+	EXPECT_EQ(st.weldDupFaces, 0) << "near-pe free must not create pe-planar weld dups";
+}
+
+// Pe-planar domain triangle: pe-flip coset must be skipped (no emit+weldDup slit).
+TEST(SymmetryPatch, EighthPePlanarFaceNoOrbitDup) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	const Vec3d hp(0.5, 0.5, 0.5);
+
+	// Crafted pe-planar face on Pz@L (all three verts Pz-locked) plus an interior apex.
+	// Oriented as a tet so each edge has opposing halfedges. Stats fill before assembly.
+	xtpms::PeriodicTriMesh craft;
+	craft.setHalfPeriod(hp);
+	const VH a = craft.add_vertex(Point(0.60f, 0.60f, 1.0f));
+	const VH b = craft.add_vertex(Point(0.80f, 0.60f, 1.0f));
+	const VH c = craft.add_vertex(Point(0.70f, 0.80f, 1.0f));
+	const VH d = craft.add_vertex(Point(0.70f, 0.70f, 0.70f));
+	auto addOriented = [&](VH x, VH y, VH z) {
+		auto fh = craft.add_face(x, y, z);
+		if (!fh.is_valid())
+			fh = craft.add_face(x, z, y);
+		ASSERT_TRUE(fh.is_valid()) << "failed to add face";
+	};
+	addOriented(a, b, c); // pe-planar
+	addOriented(a, d, b);
+	addOriented(b, d, c);
+	addOriented(c, d, a);
+	std::vector<std::uint16_t> craftLocks(craft.n_vertices(), 0);
+	craftLocks[static_cast<std::size_t>(a.idx())] = xtpms::kSymLockPz;
+	craftLocks[static_cast<std::size_t>(b.idx())] = xtpms::kSymLockPz;
+	craftLocks[static_cast<std::size_t>(c.idx())] = xtpms::kSymLockPz;
+
+	xtpms::SymmetryPatch symCraft;
+	symCraft.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats stCraft;
+	symCraft.rebuild(craft, &stCraft, &craftLocks);
+	EXPECT_GT(stCraft.planarSkipped, 0)
+		<< "pe-planar triangle must skip pe-flip coset copies";
+	EXPECT_EQ(stCraft.weldDupFaces, 0)
+		<< "pe-planar pe-flip copies must be skipped, not weldDup'd";
+
+	// Closed seed regression: idempotent rebuild stays closed with no weld dups.
+	auto mesh = makeClosedSchwarzP(hp, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const int chi0 = eulerChi(mesh);
+	xtpms::SymmetryPatch sym0;
+	sym0.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st0;
+	sym0.rebuild(mesh, &st0);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), chi0);
+	const auto locks = sym0.exportRemeshLocks();
+	ASSERT_EQ(locks.size(), mesh.n_vertices());
+
+	xtpms::SymmetryPatch sym1;
+	sym1.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st1;
+	sym1.rebuild(mesh, &st1, &locks);
+	EXPECT_EQ(countBoundaryEdges(mesh), 0);
+	EXPECT_EQ(eulerChi(mesh), chi0);
+	EXPECT_EQ(st1.rejected, 0);
+	EXPECT_EQ(st1.weldDupFaces, 0);
+}
+
+// Phase2 unfolds free@z≈0 to z=L+ε. That copy must NOT be clamped onto L and pe-stamped
+// (001 oct14 class). Edge/period-plane cuts may mint a new pe vert on the plane; the
+// free copy keeps its off-plane identity (no pe bit, coord not forced to L).
+TEST(SymmetryPatch, EighthOutsideFreePeriodCopyCutNotClamped) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	const Vec3d hp(0.5, 0.5, 0.5);
+	xtpms::PeriodicTriMesh mesh;
+	mesh.setHalfPeriod(hp);
+
+	// One wrapping triangle pe@L — free@near0 (Phase2 copies free to z≈1.000007),
+	// plus an interior apex so each edge has an opposite halfedge (OpenMesh tet).
+	const VH vPe0 = mesh.add_vertex(Point(0.62, 0.62, 1.0));
+	const VH vPe1 = mesh.add_vertex(Point(0.78, 0.62, 1.0));
+	const VH vFree = mesh.add_vertex(Point(0.70, 0.68, 7.0e-6)); // near 0, FREE
+	const VH vIn = mesh.add_vertex(Point(0.70, 0.68, 0.72));
+	auto addOriented = [&](VH x, VH y, VH z) -> bool {
+		auto fh = mesh.add_face(x, y, z);
+		if (!fh.is_valid())
+			fh = mesh.add_face(x, z, y);
+		return fh.is_valid();
+	};
+	ASSERT_TRUE(addOriented(vPe0, vPe1, vFree));
+	ASSERT_TRUE(addOriented(vPe0, vIn, vPe1));
+	ASSERT_TRUE(addOriented(vPe1, vIn, vFree));
+	ASSERT_TRUE(addOriented(vFree, vIn, vPe0));
+
+	std::vector<std::uint16_t> locks(mesh.n_vertices(), 0);
+	locks[static_cast<std::size_t>(vPe0.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(vPe1.idx())] = xtpms::kSymLockPz;
+
+	const double freeX = 0.70;
+	const double freeY = 0.68;
+
+	xtpms::SymmetryPatch sym;
+	sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st;
+	sym.rebuild(mesh, &st, &locks);
+
+	const auto outLocks = sym.exportRemeshLocks();
+	ASSERT_EQ(outLocks.size(), mesh.n_vertices());
+
+	int peCutsOnPlane = 0;
+	for (auto vh : mesh.vertices()) {
+		if (mesh.status(vh).deleted())
+			continue;
+		const Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		const auto Lbit = outLocks[static_cast<std::size_t>(vh.idx())];
+		for (int a = 0; a < 3; ++a) {
+			const double wa = p[a];
+			const bool exactPe = (wa == 0.0 || wa == 1.0);
+			const bool peBit =
+				(Lbit & static_cast<std::uint16_t>(xtpms::kSymLockPx << a)) != 0;
+			if (peBit) {
+				EXPECT_TRUE(exactPe)
+					<< "pe-tagged vert must lie on exact 0/L, v" << vh.idx()
+					<< " ax=" << a << " p=" << p.transpose();
+			}
+			if (!exactPe) {
+				EXPECT_FALSE(peBit) << "off-plane vert must stay free of pe, v" << vh.idx()
+									<< " ax=" << a << " p=" << p.transpose();
+			}
+		}
+		// Free-copy clamp would place peZ exactly at the free's xy on z=L.
+		const bool sameXy = std::hypot(p[0] - freeX, p[1] - freeY) < 1e-9;
+		const bool peZ =
+			(Lbit & static_cast<std::uint16_t>(xtpms::kSymLockPz)) != 0;
+		EXPECT_FALSE(sameXy && p[2] == 1.0 && peZ)
+			<< "free period-copy was clamped to pe@L at free xy (" << p.transpose()
+			<< ") — want a new cut on the plane, not stamp of the copy";
+		if (peZ && (p[2] == 0.0 || p[2] == 1.0))
+			++peCutsOnPlane;
+	}
+	EXPECT_GT(peCutsOnPlane, 0) << "expected pe verts on the period plane after cut/rebuild";
+	EXPECT_EQ(st.weldDupFaces, 0);
 }

@@ -608,80 +608,14 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		const int chi0 = meshChi(mesh);
 		logDrift("iter_start", iter);
 
-		// [1] remesh first.  Surgery runs after remesh (below) so it can excise creases /
-		// self-intersections that remesh introduces before the symmetry rebuild welds the cell.
+		// Schedule flags shared by surgery + remesh. Surgery runs first; remesh heals the
+		// post-surgery mesh before the symmetry rebuild welds the cell.
 		bool doRemesh =
 			opts.enableRemesh && opts.remeshInterval > 0 && (iter % opts.remeshInterval == 0);
-		PeriodicTriMesh beforeRemesh = mesh;
-		if (doRemesh) {
-			RemeshOptions remeshOptsIter = remeshOpts;
-			if (remeshOptsIter.failureDumpDir.empty())
-				remeshOptsIter.failureDumpDir = dumpDir;
-			// Optional per-stage remesh dumps (obj+locks) for twin provenance.
-			if (const char* rd = std::getenv("XTPMS_REMESH_DEBUG")) {
-				remeshOptsIter.debugOutputDir =
-					std::string(rd) + "/iter" + std::to_string(iter);
-				std::error_code ec;
-				std::filesystem::create_directories(remeshOptsIter.debugOutputDir, ec);
-			}
-			// Plane lock follows remeshOpts.symmetry (applyRemeshSymmetryFlags inside remesh).
-			// XTPMS_NO_SYM_PLANE_LOCK=1 disables the lock (diagnostic only).
-			if (std::getenv("XTPMS_NO_SYM_PLANE_LOCK") != nullptr) {
-				remeshOptsIter.symmetry = RemeshSymmetry::None;
-				remeshOptsIter.inheritedSymLocks.clear();
-			} else {
-				remeshOptsIter.symmetry = remeshOpts.symmetry;
-				remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
-			}
-			std::vector<SymPlaneLock> remeshLocks;
-			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
-				std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
-						  << iter << "\n";
-				// Remesh already dumped its before/after; also keep pre-remesh snapshot.
-				beforeRemesh.saveUnitCell(dumpDir + "/longedge_before_remesh_iter" +
-											  std::to_string(iter) + ".obj",
-										  /*split=*/false);
-				restoreBest();
-				break;
-			}
-			if (!remeshLocks.empty())
-				remeshOpts.inheritedSymLocks = std::move(remeshLocks);
-			logDrift("after_remesh", iter);
-			bool hasBoundary = false;
-			for (auto e_it = mesh.edges_begin(); e_it != mesh.edges_end() && !hasBoundary; ++e_it) {
-				if (mesh.is_boundary(*e_it))
-					hasBoundary = true;
-			}
-			if (hasBoundary) {
-				PeriodicTriMesh beforeMerge = mesh;
-				mesh.mergePeriodBoundary();
-				if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
-						mesh, beforeMerge, "merge_iter" + std::to_string(iter), dumpDir, maxFrac)) {
-					std::cerr << "tailorADC abort: excessive Euclidean edge after merge at iter "
-							  << iter << "\n";
-					restoreBest();
-					break;
-				}
-			}
-			// Clean up isolated vertices
-			{
-				mesh.request_vertex_status();
-				bool cleaned = false;
-				for (auto v_it = mesh.vertices_begin(); v_it != mesh.vertices_end(); ++v_it)
-					if (mesh.valence(*v_it) == 0) {
-						mesh.delete_vertex(*v_it, false);
-						cleaned = true;
-					}
-				if (cleaned)
-					mesh.garbage_collection();
-			}
-			if (!checkComponents("remesh", iter))
-				break;
-		}
 
-		// [1.5] surgery: after remesh, before the octant rebuild.  Remesh can leave wrinkled /
-		// singular patches at creases; surgery cuts those out so the mirrored cell stays manifold.
-		// When remesh is sparse, still allow surgery on remesh iterations (and other scheduled ones).
+		// [1] surgery first. Excise singular / high-curvature patches; the remesh below
+		// repairs the cut mesh. When remesh is sparse, still allow surgery on remesh
+		// iterations (and other scheduled ones) via (iter > 0 || doRemesh).
 		if (opts.enableSurgery && iter >= opts.surgeryStartIter &&
 			iter % opts.surgeryInterval == 0 && (iter > 0 || doRemesh)) {
 			PeriodicTriMesh beforeSurgery = mesh;
@@ -748,6 +682,74 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				}
 				logDrift("after_surgery", iter);
 			}
+		}
+
+		// [1.5] remesh after surgery so remesh can heal surgery scars before rebuild.
+		PeriodicTriMesh beforeRemesh = mesh;
+		if (doRemesh) {
+			RemeshOptions remeshOptsIter = remeshOpts;
+			if (remeshOptsIter.failureDumpDir.empty())
+				remeshOptsIter.failureDumpDir = dumpDir;
+			// Optional per-stage remesh dumps (obj+locks) for twin provenance.
+			if (const char* rd = std::getenv("XTPMS_REMESH_DEBUG")) {
+				remeshOptsIter.debugOutputDir =
+					std::string(rd) + "/iter" + std::to_string(iter);
+				std::error_code ec;
+				std::filesystem::create_directories(remeshOptsIter.debugOutputDir, ec);
+			}
+			// Plane lock follows remeshOpts.symmetry (applyRemeshSymmetryFlags inside remesh).
+			// XTPMS_NO_SYM_PLANE_LOCK=1 disables the lock (diagnostic only).
+			if (std::getenv("XTPMS_NO_SYM_PLANE_LOCK") != nullptr) {
+				remeshOptsIter.symmetry = RemeshSymmetry::None;
+				remeshOptsIter.inheritedSymLocks.clear();
+			} else {
+				remeshOptsIter.symmetry = remeshOpts.symmetry;
+				remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
+			}
+			std::vector<SymPlaneLock> remeshLocks;
+			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
+				std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
+						  << iter << "\n";
+				// Remesh already dumped its before/after; also keep pre-remesh snapshot.
+				beforeRemesh.saveUnitCell(dumpDir + "/longedge_before_remesh_iter" +
+											  std::to_string(iter) + ".obj",
+										  /*split=*/false);
+				restoreBest();
+				break;
+			}
+			if (!remeshLocks.empty())
+				remeshOpts.inheritedSymLocks = std::move(remeshLocks);
+			logDrift("after_remesh", iter);
+			bool hasBoundary = false;
+			for (auto e_it = mesh.edges_begin(); e_it != mesh.edges_end() && !hasBoundary; ++e_it) {
+				if (mesh.is_boundary(*e_it))
+					hasBoundary = true;
+			}
+			if (hasBoundary) {
+				PeriodicTriMesh beforeMerge = mesh;
+				mesh.mergePeriodBoundary();
+				if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
+						mesh, beforeMerge, "merge_iter" + std::to_string(iter), dumpDir, maxFrac)) {
+					std::cerr << "tailorADC abort: excessive Euclidean edge after merge at iter "
+							  << iter << "\n";
+					restoreBest();
+					break;
+				}
+			}
+			// Clean up isolated vertices
+			{
+				mesh.request_vertex_status();
+				bool cleaned = false;
+				for (auto v_it = mesh.vertices_begin(); v_it != mesh.vertices_end(); ++v_it)
+					if (mesh.valence(*v_it) == 0) {
+						mesh.delete_vertex(*v_it, false);
+						cleaned = true;
+					}
+				if (cleaned)
+					mesh.garbage_collection();
+			}
+			if (!checkComponents("remesh", iter))
+				break;
 		}
 
 		// [2.4] symmetry: rebuild as check + orbit weld; report pre/post drift.

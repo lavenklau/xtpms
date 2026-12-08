@@ -649,37 +649,17 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 					restoreBest();
 					break;
 				}
-				// Fine remesh + symmetry: surgery can leave mirror-straddling edges that later
-				// rebuilds turn into non-manifold disk-splits. Reject such surgery.
-				if (sym.enabled) {
-					const int cross =
-						countOrthoMirrorCrossEdges(mesh, remeshOpts.orthoSymMode, 1e-5);
-					if (cross > 0) {
-						std::cerr << "[tailorADC] surgery left mirrorCross=" << cross
-								  << " at iter " << iter << "; restoring pre-surgery mesh\n";
-						mesh = beforeSurgery;
-					} else {
-						if (!opts.outputDir.empty()) {
-							if (opts.logSurgery)
-								beforeSurgery.saveUnitCell(opts.outputDir + "/befsur_" +
-														   std::to_string(iter) + ".obj");
-							mesh.saveUnitCell(opts.outputDir + "/aftsur_" + std::to_string(iter) +
-											  ".obj");
-						}
-						conv.objHistory.clear();
-						conv.stepHistory.clear();
-					}
-				} else {
-					if (!opts.outputDir.empty()) {
-						if (opts.logSurgery)
-							beforeSurgery.saveUnitCell(opts.outputDir + "/befsur_" +
-													   std::to_string(iter) + ".obj");
-						mesh.saveUnitCell(opts.outputDir + "/aftsur_" + std::to_string(iter) +
-										  ".obj");
-					}
-					conv.objHistory.clear();
-					conv.stepHistory.clear();
+				// Mirror-straddle / rebuild safety is checked after remesh (below), so remesh
+				// can still heal surgery scars before those asserts fire.
+				if (!opts.outputDir.empty()) {
+					if (opts.logSurgery)
+						beforeSurgery.saveUnitCell(opts.outputDir + "/befsur_" +
+												   std::to_string(iter) + ".obj");
+					mesh.saveUnitCell(opts.outputDir + "/aftsur_" + std::to_string(iter) +
+									  ".obj");
 				}
+				conv.objHistory.clear();
+				conv.stepHistory.clear();
 				logDrift("after_surgery", iter);
 			}
 		}

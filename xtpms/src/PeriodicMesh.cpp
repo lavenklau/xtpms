@@ -1460,6 +1460,11 @@ int PeriodicTriMesh::countFaceComponents() {
 	return nComp;
 }
 
+void weldMeshByPosition(PeriodicTriMesh& mesh, double weldTol,
+                        double Lx, double Ly, double Lz, const double domMin[3]) {
+	weldAndRebuildMesh(mesh, weldTol, Lx, Ly, Lz, domMin);
+}
+
 int PeriodicTriMesh::removeDuplicateFaces() {
 	this->request_face_status();
 	this->request_vertex_status();

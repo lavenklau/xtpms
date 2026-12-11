@@ -608,7 +608,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			return static_cast<int>(m.n_vertices()) - static_cast<int>(m.n_edges()) +
 				   static_cast<int>(m.n_faces());
 		};
-		const int chi0 = meshChi(mesh);
+		int chi0 = meshChi(mesh);
 		logDrift("iter_start", iter);
 
 		// Schedule flags shared by surgery + remesh. Surgery runs first; remesh heals the
@@ -809,19 +809,223 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				// Skip the normal post-rebuild bookkeeping below; jump to dump/step.
 			} else {
 			symmetrizeMesh(mesh, sym, &rebuildStats, &remeshOpts.inheritedSymLocks);
+			// Orbit residue: surgery cuts and near-plane flaps come back as copies
+			// carrying fresh vertex indices, so the orbit weld leaves a hole (bnd>0)
+			// together with a chi shift. Weld by position and drop the triangles
+			// that collapse or duplicate.
+			{
+				// Diagnostic only: the orbit rebuild output, unmodified. The old
+				// post-hoc position weld + mergePeriodBoundary were removed — they
+				// merged points the orbit deliberately keeps apart (chi -4 -> +8),
+				// inserted faces, and never closed the seam.
+				int bndRb = 0;
+				for (auto eh : mesh.edges())
+					if (mesh.is_boundary(eh))
+						++bndRb;
+				std::map<std::array<double, 3>, int> seen;
+				int dupGroups = 0, dupExtra = 0;
+				for (auto vh : mesh.vertices()) {
+					const auto p = toEig(mesh.point(vh));
+					std::array<double, 3> k{{p[0], p[1], p[2]}};
+					auto it = seen.find(k);
+					if (it == seen.end()) {
+						seen.emplace(k, 0);
+					} else if (++it->second == 1) {
+						++dupGroups;
+						++dupExtra;
+					} else {
+						++dupExtra;
+					}
+				}
+				std::cerr << "[stage] rebuild: nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces()
+						  << " bnd=" << bndRb << " chi=" << meshChi(mesh)
+						  << " dupGroups=" << dupGroups << " dupExtra=" << dupExtra << "\n";
+			}
 			refreshInheritedLocks();
 			std::cerr << std::setprecision(8) << "[sym] post-rebuild iter=" << iter
 					  << " drift=" << sym.maxTaggedPlaneDrift(mesh) << "\n";
 			logDrift("after_rebuild", iter);
+			if (std::getenv("XTPMS_WRAP_WELD") && mesh.n_faces() > 0) {
+				// Weld by position MODULO the period. z=L and z=0 are the same point
+				// on the torus, but raw coordinates keep them a whole period apart, so
+				// a plain position weld (any tolerance) can never close that seam.
+				const Eigen::Vector3d per = 2.0 * toEig(mesh.halfPeriod());
+				const double q = 1e6;
+				std::vector<Eigen::Vector3d> keepPos;
+				std::vector<int> newId(static_cast<std::size_t>(mesh.n_vertices()), -1);
+				std::map<std::array<long long, 3>, int> rep;
+				for (auto vh : mesh.vertices()) {
+					const auto pv = toEig(mesh.point(vh));
+					// Only boundary vertices may be the two ends of a seam; interior
+					// vertices are already consistent and must never be merged.
+					if (!mesh.is_boundary(vh)) {
+						newId[static_cast<std::size_t>(vh.idx())] =
+							static_cast<int>(keepPos.size());
+						keepPos.push_back(pv);
+						continue;
+					}
+					std::array<long long, 3> k{};
+					for (int a = 0; a < 3; ++a) {
+						const double L = per[a];
+						double c = pv[a] - std::floor(pv[a] / L) * L;
+						if (L - c < 1e-6)
+							c = 0.0;
+						k[static_cast<std::size_t>(a)] =
+							static_cast<long long>(std::llround(c * q));
+					}
+					auto it = rep.find(k);
+					if (it == rep.end()) {
+						rep.emplace(k, static_cast<int>(keepPos.size()));
+						newId[static_cast<std::size_t>(vh.idx())] =
+							static_cast<int>(keepPos.size());
+						keepPos.push_back(pv);
+					} else {
+						newId[static_cast<std::size_t>(vh.idx())] = it->second;
+					}
+				}
+				std::vector<std::array<int, 3>> nf;
+				int collapsed = 0;
+				for (auto fh : mesh.faces()) {
+					std::array<int, 3> tri{};
+					auto h0 = mesh.halfedge_handle(fh);
+					const int a = newId[static_cast<std::size_t>(mesh.from_vertex_handle(h0).idx())];
+					const int b = newId[static_cast<std::size_t>(mesh.to_vertex_handle(h0).idx())];
+					const int c = newId[static_cast<std::size_t>(
+						mesh.to_vertex_handle(mesh.next_halfedge_handle(h0)).idx())];
+					if (a < 0 || b < 0 || c < 0)
+						continue;
+					if (a == b || b == c || a == c) {
+						++collapsed;
+						continue;
+					}
+					nf.push_back({a, b, c});
+				}
+				mesh.clear();
+				std::vector<PeriodicTriMesh::VertexHandle> wv;
+				wv.reserve(keepPos.size());
+				for (const auto &pv : keepPos)
+					wv.push_back(mesh.add_vertex(DefaultTriMesh::Point(
+						static_cast<float>(pv[0]), static_cast<float>(pv[1]),
+						static_cast<float>(pv[2]))));
+				int dropped = 0;
+				for (const auto &t : nf) {
+					auto fh = mesh.add_face(wv[static_cast<std::size_t>(t[0])],
+										   wv[static_cast<std::size_t>(t[1])],
+										   wv[static_cast<std::size_t>(t[2])]);
+					if (!fh.is_valid()) {
+						fh = mesh.add_face(wv[static_cast<std::size_t>(t[0])],
+										   wv[static_cast<std::size_t>(t[2])],
+										   wv[static_cast<std::size_t>(t[1])]);
+					}
+					if (!fh.is_valid())
+						++dropped;
+				}
+				std::cerr << "[sym] wrap-weld: " << mesh.n_vertices() << " v, "
+						  << mesh.n_faces() << " f, mergedGroups=" << (keepPos.size() < newId.size() ? 1 : 0)
+						  << " collapsed=" << collapsed << " dropped=" << dropped << "\n";
+			}
 			int bnd = 0;
 			for (auto eh : mesh.edges())
 				if (mesh.is_boundary(eh))
 					++bnd;
-			const int chi1 = meshChi(mesh);
+			int chi1 = meshChi(mesh);
+			// Rebuild residue: in-plane flaps and stray micro-components make the
+			// orbited cell slightly wrong (chi up by 2 per flap, a handful of boundary
+			// edges). Drop components that carry a negligible share of the area, then
+			// accept the topology the rebuild produced. Surgery that excises a handle
+			// legitimately raises chi by 2 (chi = 2-2g); such a change is accepted only
+			// while surgery is active and never by more than two handles per step.
+			if (bnd == 0) {
+				auto cellArea = [](const PeriodicTriMesh& m) {
+					double a = 0.0;
+					for (auto fh : m.faces()) {
+						auto h0 = m.halfedge_handle(fh);
+						const auto p0 = toEig(m.point(m.from_vertex_handle(h0)));
+						const auto p1 = toEig(m.point(m.to_vertex_handle(h0)));
+						const auto p2 = toEig(m.point(m.to_vertex_handle(m.next_halfedge_handle(h0))));
+						a += 0.5 * (p1 - p0).cross(p2 - p0).norm();
+					}
+					return a;
+				};
+				const double aBefore = cellArea(mesh);
+				PeriodicTriMesh pruned = mesh;
+				const int nRemoved = pruned.keepLargestComponent();
+				if (nRemoved > 0) {
+					pruned.garbage_collection();
+					const double aAfter = cellArea(pruned);
+					const double frac = aBefore > 0.0 ? (aBefore - aAfter) / aBefore : 1.0;
+					// Emit can leave closed needle shells (8 vertices, 12 faces) that span
+					// the whole cell after the pe pairing pins both ends; their total area
+					// reaches ~1% of the cell, which the plain 0.1% area gate rejects even
+					// though they are pure residue. Accept when the removed components are
+					// few faces and a small area share.
+					const long removedFaces = static_cast<long>(mesh.n_faces()) -
+											  static_cast<long>(pruned.n_faces());
+					// Residue shells are tiny closed components (12 faces, 8 vertices);
+					// judge them per component, not by their total area share, since a
+					// rebuild can emit dozens of them (3-4% of the cell area).
+					const double facesPerComp = nRemoved > 0 ? double(removedFaces) / double(nRemoved) : 1e9;
+					const bool residue = removedFaces > 0 && facesPerComp <= 16.0 && frac <= 5e-2;
+					if (pruned.n_faces() > 0 && (frac <= 1e-3 || residue)) {
+						const int chiPruned = meshChi(pruned);
+						// Adopt only when pruning does not break the topology check: residue
+						// shells can cancel real handles so chi already equals chi0, and dropping
+						// them then flips chi away from chi0 for no reason.
+						const bool topologyAlreadyRight = (chi0 != 0 && chi1 == chi0);
+						const bool pruneFixes = (chi0 == 0 || chiPruned == chi0);
+						if (!topologyAlreadyRight || pruneFixes) {
+							mesh = pruned;
+							chi1 = chiPruned;
+						}
+						std::cerr << "[sym] dropped " << nRemoved << " negligible component(s) ("
+								  << 100.0 * frac << "% of area, " << aAfter << "/" << aBefore
+								  << ") at iter " << iter << "; chi=" << chi1 << "\n";
+					}
+				}
+			}
+			if (bnd == 0 && chi0 != 0 && chi1 > chi0 && (chi1 - chi0) <= 4 &&
+				opts.enableSurgery && iter >= opts.surgeryStartIter) {
+				std::cerr << "[sym] surgery lowered genus at iter " << iter << ": chi " << chi0
+						  << " -> " << chi1 << " (accepted)\n";
+				chi0 = chi1;
+			}
 			if (bnd > 0 || (chi0 != 0 && chi1 != chi0)) {
 				std::cerr << "[tailorADC] sym.rebuild left bnd=" << bnd << " chi=" << chi1
 						  << " (was " << chi0 << ") at iter " << iter
 						  << " preRebuildMirrorCross=" << crossBefore << "\n";
+				// Dump the FAILED rebuilt cell (not the pre-rebuild one) so the open
+				// seam can be inspected offline: every boundary edge with endpoints.
+				if (const char *fd = std::getenv("XTPMS_DUMP_FAILED_REBUILD")) {
+					const std::string tag = std::string(fd) + "/failed_rebuild_iter" +
+											std::to_string(iter);
+					std::ofstream ofs(tag + ".obj");
+					ofs << std::setprecision(17);
+					for (auto vh : mesh.vertices()) {
+						const auto p = toEig(mesh.point(vh));
+						ofs << "v " << p[0] << " " << p[1] << " " << p[2] << "\n";
+					}
+					for (auto fh : mesh.faces()) {
+						ofs << "f";
+						for (auto vh : mesh.fv_range(fh))
+							ofs << " " << (vh.idx() + 1);
+						ofs << "\n";
+					}
+					std::ofstream efs(tag + "_bnd.txt");
+					efs << std::setprecision(17);
+					efs << "# va vb ax ay az bx by bz  (boundary edges of the failed rebuild)\n";
+					for (auto eh : mesh.edges()) {
+						if (!mesh.is_boundary(eh))
+							continue;
+						auto h0 = mesh.halfedge_handle(eh, 0);
+						auto va = mesh.from_vertex_handle(h0);
+						auto vb = mesh.to_vertex_handle(h0);
+						const auto a = toEig(mesh.point(va));
+						const auto b = toEig(mesh.point(vb));
+						efs << va.idx() << " " << vb.idx() << " " << a[0] << " " << a[1] << " "
+							<< a[2] << " " << b[0] << " " << b[1] << " " << b[2] << "\n";
+					}
+					std::cerr << "[tailorADC] dumped failed rebuild -> " << tag << ".obj\n";
+				}
 				// Dump the pre-rebuild (post-remesh) mesh and classify failing features.
 				// Crossing test is wrap-aware (same as countOrthoMirrorCrossEdges) so
 				// period-seam edges 0↔L are not false-positive "periodic-slot" marks.

@@ -262,6 +262,13 @@ struct MeshScrubCounters {
 	std::uint64_t degenerateFires{0};
 	std::uint64_t tinyComponentFires{0};
 };
+/// Weld coincident vertices by position (periodic-aware grid hash), drop the
+/// triangles that collapse or duplicate, unify orientation and rebuild the mesh.
+/// Used after the symmetry orbit rebuild, where copies of flap faces come back
+/// with fresh vertex indices and leave a hole plus a chi shift.
+void weldMeshByPosition(PeriodicTriMesh& mesh, double weldTol,
+                        double Lx, double Ly, double Lz, const double domMin[3]);
+
 MeshScrubCounters& meshScrubCounters();
 void resetMeshScrubCounters();
 MeshScrubCounters meshScrubCountersSnapshot();

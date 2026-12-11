@@ -68,6 +68,12 @@ void applyDiscoverySurgery(xtpms::TailorADCOptions& opts) {
 	opts.enableSurgery = g_discoverySurgery.enable;
 	opts.surgeryStartIter = g_discoverySurgery.startIter;
 	opts.surgeryInterval = g_discoverySurgery.interval;
+	// Curvature threshold for excision: higher = gentler, only genuine spikes.
+	if (const char* t = std::getenv("XTPMS_SURGERY_TOL")) {
+		const double v = std::atof(t);
+		if (v > 0.0)
+			opts.surgeryOpts.singularityTol = v;
+	}
 }
 
 // Unit-cell OBJ export with periodic seams cut (splitUnitCell), never welded across 0/L.
@@ -572,6 +578,14 @@ struct AdaptiveSizing {
 	double scale{1.0};
 };
 
+double remeshAdaptFromEnv() {
+	if (const char* e = std::getenv("XTPMS_REMESH_ADAPTIVE")) {
+		if (std::atof(e) <= 0.0)
+			return 0.0;
+	}
+	return 1.0;
+}
+
 double remeshScaleFromEnv() {
 	if (const char* e = std::getenv("XTPMS_REMESH_SCALE")) {
 		const double s = std::atof(e);
@@ -586,16 +600,20 @@ AdaptiveSizing chooseAdaptiveSizing(const xtpms::PeriodicTriMesh& mesh, double s
 	AdaptiveSizing s;
 	s.flatLen = ro.targetLength;
 	s.minLen = ro.minLength;
-	s.adaptiveEps = ro.adaptiveEps;
+	s.adaptiveEps = (remeshAdaptFromEnv() > 0.0) ? ro.adaptiveEps : 0.0;
 	s.scale = ro.targetLengthScale;
 	return s;
 }
 
 // Leave targetLength < 0 so tailorADC applies defaultRemeshOptions(mesh, scale).
-void applyDefaultRemeshOpts(xtpms::TailorADCOptions& opts, double scale) {
-	opts.remeshOpts.targetLength = -1.0;
-	opts.remeshOpts.minLength = -1.0;
-	opts.remeshOpts.adaptiveEps = 1.0;
+void applyDefaultRemeshOpts(xtpms::TailorADCOptions& opts, double scale,
+				   const xtpms::PeriodicTriMesh& mesh) {
+	// Resolve here: passing -1 makes tailorADC re-derive its own defaults, which
+	// ignored the requested uniform size.
+	const auto ro = xtpms::defaultRemeshOptions(mesh, scale);
+	opts.remeshOpts.targetLength = ro.targetLength;
+	opts.remeshOpts.minLength = ro.minLength;
+	opts.remeshOpts.adaptiveEps = remeshAdaptFromEnv() * ro.adaptiveEps;
 	opts.remeshOpts.targetLengthScale = scale;
 }
 
@@ -973,7 +991,7 @@ int runRerunMode(const Vec3d& hp, double L, int mcRes, const std::vector<LibEntr
 		const double neck = estimateMinNeckRadius(mesh, L);
 		const double rscale = remeshScaleFromEnv();
 		const AdaptiveSizing sizing = chooseAdaptiveSizing(mesh, rscale);
-		applyDefaultRemeshOpts(opts, rscale);
+		applyDefaultRemeshOpts(opts, rscale, mesh);
 		opts.outputDir = runDir.string();
 		opts.remeshOpts.failureDumpDir = runDir.string();
 		opts.saveInterval = maxIter;
@@ -1577,18 +1595,30 @@ int runOneTask(const SeedSpec& specIn, const Vec3d& hp, double L, int mcRes, int
 	SeedSpec spec = specIn;
 	const auto remeshSym = symFromTag(spec.sym);
 	const auto ortho = orthoFromTag(spec.sym);
+	const auto runDir = outRoot() / spec.id;
+	std::filesystem::create_directories(runDir);
+
 	xtpms::PeriodicTriMesh mesh;
 	xtpms::resetMeshScrubCounters();
-	if (const char* why = tryBuildSeedMesh(spec, hp, L, mcRes, mesh)) {
-		std::cerr << "[task] " << spec.id << " seed reject=" << why << "\n";
-		return 3;
+	bool reusedSeed = false;
+	if (std::getenv("XTPMS_DISCOVERY_REUSE_SEED") != nullptr &&
+		std::filesystem::exists(runDir / "seed.obj")) {
+		reusedSeed = loadUnitCellObj(runDir / "seed.obj", hp, mesh) && countBnd(mesh) == 0;
+		if (reusedSeed)
+			std::cerr << "[task] " << spec.id << " reusing " << (runDir / "seed.obj")
+					  << " nv=" << mesh.n_vertices() << "\n";
+	}
+	if (!reusedSeed) {
+		if (const char* why = tryBuildSeedMesh(spec, hp, L, mcRes, mesh)) {
+			std::cerr << "[task] " << spec.id << " seed reject=" << why << "\n";
+			return 3;
+		}
 	}
 	const double rscale = remeshScaleFromEnv();
 	const AdaptiveSizing sizing = chooseAdaptiveSizing(mesh, rscale);
 	const int chi0 = eulerChi(mesh);
 	const int g0 = genusFromChi(chi0);
-	const auto runDir = outRoot() / spec.id;
-	std::filesystem::create_directories(runDir);
+	if (!reusedSeed)
 	saveSplitUnitCell(mesh, runDir / "seed.obj");
 
 	ShapeDesc d0 = makeDesc(mesh);
@@ -1611,7 +1641,7 @@ int runOneTask(const SeedSpec& specIn, const Vec3d& hp, double L, int mcRes, int
 	opts.remeshOpts.symmetry = remeshSym;
 	opts.remeshOpts.outerIter = 1;
 	opts.remeshOpts.innerIter = 5;
-	applyDefaultRemeshOpts(opts, rscale);
+	applyDefaultRemeshOpts(opts, rscale, mesh);
 	opts.outputDir = runDir.string();
 	opts.remeshOpts.failureDumpDir = runDir.string();
 	opts.saveInterval = maxIter;
@@ -1693,11 +1723,75 @@ int runOneTask(const SeedSpec& specIn, const Vec3d& hp, double L, int mcRes, int
 } // namespace
 
 int main(int argc, char** argv) {
+	// Standalone check: build a mesh straight from a dumped soup, with none of the
+	// emit-time representative logic, and report how many add_face calls fail.
+	if (argc >= 3 && std::string(argv[1]) == "--soup-test") {
+		const std::string dir = argv[2];
+		std::vector<Vec3d> P;
+		std::vector<std::array<int, 3>> Fc;
+		{
+			std::ifstream in(dir + "/postweld_pos.txt");
+			std::string line;
+			while (std::getline(in, line)) {
+				if (line.empty() || line[0] == '#')
+					continue;
+				std::istringstream ss(line);
+				int id, oc;
+				double x, y, z;
+				ss >> id >> x >> y >> z >> oc;
+				P.emplace_back(x, y, z);
+			}
+		}
+		{
+			std::ifstream in(dir + "/postweld_faces.txt");
+			std::string line;
+			while (std::getline(in, line)) {
+				if (line.empty() || line[0] == '#')
+					continue;
+				std::istringstream ss(line);
+				int id, a, b, c, g, d, q, det;
+				ss >> id >> a >> b >> c >> g >> d >> q >> det;
+				Fc.push_back({a, b, c});
+			}
+		}
+		xtpms::PeriodicTriMesh m;
+		std::vector<xtpms::PeriodicTriMesh::VertexHandle> vh;
+		vh.reserve(P.size());
+		for (const auto &p : P)
+			vh.push_back(m.add_vertex(xtpms::DefaultTriMesh::Point(
+				static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2]))));
+		int ok = 0, fail = 0, flip = 0;
+		for (const auto &f : Fc) {
+			auto h = m.add_face(vh[static_cast<std::size_t>(f[0])],
+							   vh[static_cast<std::size_t>(f[1])],
+							   vh[static_cast<std::size_t>(f[2])]);
+			if (!h.is_valid()) {
+				h = m.add_face(vh[static_cast<std::size_t>(f[0])],
+							   vh[static_cast<std::size_t>(f[2])],
+							   vh[static_cast<std::size_t>(f[1])]);
+				if (h.is_valid())
+					++flip;
+			}
+			if (h.is_valid())
+				++ok;
+			else
+				++fail;
+		}
+		std::cout << "soup-test nv=" << P.size() << " nf=" << Fc.size() << " added=" << ok
+				  << " failed=" << fail << " flipped=" << flip << "\n";
+		return 0;
+	}
+
 	const Vec3d hp(0.5, 0.5, 0.5);
 	const double L = 1.0;
 	const int mcRes = 64; // resolve thin handles; adaptive flat~0.05
 	const bool quick = std::getenv("XTPMS_DISCOVERY_QUICK") != nullptr;
-	const int maxIter = quick ? 20 : 200;
+	int maxIter = quick ? 20 : 200;
+	if (const char* envMi = std::getenv("XTPMS_DISCOVERY_MAXITER")) {
+		const int v = std::atoi(envMi);
+		if (v > 0)
+			maxIter = v;
+	}
 	const int targetPerSym = quick ? 4 : 40; // ~40 per symmetry (Fourier+skeleton mix)
 	const int maxAttemptsFactor = 20;		 // single-comp + genus 4–25 is stricter
 	bool doRerun = false;
@@ -1827,7 +1921,7 @@ int main(int argc, char** argv) {
 			opts.remeshOpts.symmetry = xtpms::RemeshSymmetry::Ortho;
 			opts.remeshOpts.outerIter = 1;
 			opts.remeshOpts.innerIter = 5;
-			applyDefaultRemeshOpts(opts, rscale);
+			applyDefaultRemeshOpts(opts, rscale, mesh);
 			opts.abortOnComponentSplit = true;
 			const auto confDir = outRoot() / (std::string(id) + "_confirm");
 			std::filesystem::create_directories(confDir);
@@ -2090,7 +2184,7 @@ int main(int argc, char** argv) {
 			opts.remeshOpts.symmetry = job.remeshSym;
 			opts.remeshOpts.outerIter = 1;
 			opts.remeshOpts.innerIter = 5;
-			applyDefaultRemeshOpts(opts, rscale);
+			applyDefaultRemeshOpts(opts, rscale, mesh);
 			opts.outputDir = runDir.string();
 			opts.remeshOpts.failureDumpDir = runDir.string();
 			opts.saveInterval = maxIter;

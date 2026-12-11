@@ -1,4 +1,4 @@
-﻿#include <gtest/gtest.h>
+#include <gtest/gtest.h>
 
 #include <array>
 #include <algorithm>
@@ -2767,7 +2767,11 @@ TEST(DelaunayRemesh, GyroidRemeshPreservesClosed) {
 
 	OpenMesh::IO::write_mesh(mesh, "gyroid_after_remesh.obj");
 }
-TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
+
+// scale=1 must reproduce array-11064900 densify sizing:
+//   flat = 0.05·meanPeriod, minL = clamp(0.35·neck, 0.008·P, 0.0225·P), adaptEps=1.
+// Struct default adaptiveEps must not leak the old 0.6 sentinel.
+TEST(RemeshDefaults, ScaleOneMatchesArray11064900Semantics) {
 	const Vec3d hp(0.5, 0.5, 0.5);
 	auto pMesh = makeClosedSchwarzP(hp, 16);
 	auto cyl = makeClosedAxisCylinders(hp, 0.34, 16);
@@ -2775,18 +2779,23 @@ TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
 	ASSERT_EQ(countBoundaryEdges(cyl), 0);
 
 	EXPECT_DOUBLE_EQ(xtpms::RemeshOptions{}.adaptiveEps, 1.0);
+	EXPECT_NEAR(xtpms::ohSkeletonCoarsenLength(1.0, 1.0), 0.08, 1e-14);
+	EXPECT_NEAR(xtpms::ohSkeletonCoarsenLength(1.0, 2.0), 0.16, 1e-14);
 
 	for (auto* mesh : {&pMesh, &cyl}) {
 		const double meanPeriod = std::cbrt(mesh->latticeVolume());
+		const double neck = xtpms::estimateMinNeckRadius(*mesh);
+		const double expectMin =
+			std::clamp(0.35 * neck, 0.008 * meanPeriod, 0.0225 * meanPeriod);
 		const auto d1 = xtpms::defaultRemeshOptions(*mesh, 1.0);
-		EXPECT_NEAR(d1.targetLength, meanPeriod * 0.1, 1e-14);
-		EXPECT_NEAR(d1.minLength, d1.targetLength * 0.1, 1e-14);
+		EXPECT_NEAR(d1.targetLength, 0.05 * meanPeriod, 1e-14);
+		EXPECT_NEAR(d1.minLength, expectMin, 1e-14);
 		EXPECT_DOUBLE_EQ(d1.adaptiveEps, 1.0);
 		EXPECT_DOUBLE_EQ(d1.targetLengthScale, 1.0);
 
 		const auto d2 = xtpms::defaultRemeshOptions(*mesh, 2.0);
 		EXPECT_NEAR(d2.targetLength, 2.0 * d1.targetLength, 1e-14);
-		EXPECT_NEAR(d2.minLength, d2.targetLength * 0.1, 1e-14);
+		EXPECT_NEAR(d2.minLength, 2.0 * d1.minLength, 1e-14);
 		EXPECT_DOUBLE_EQ(d2.targetLengthScale, 2.0);
 
 		// Unscaled overload / scale omitted ≡ scale 1.
@@ -2795,14 +2804,15 @@ TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
 		EXPECT_NEAR(d0.minLength, d1.minLength, 1e-14);
 	}
 
-	// Remesh pass at scale=1 on coarse P MC: may refine up to flat=0.1 (seed edges are
-	// coarser); must stay closed and report the legacy flat/min.
+	// Remesh pass at scale=1 on coarse P MC: may refine toward flat=0.05; stay closed.
 	{
 		auto mesh = pMesh;
 		const int nv0 = int(mesh.n_vertices());
 		auto ro = xtpms::defaultRemeshOptions(mesh, 1.0);
-		EXPECT_NEAR(ro.targetLength, 0.1, 1e-14);
-		EXPECT_NEAR(ro.minLength, 0.01, 1e-14);
+		EXPECT_NEAR(ro.targetLength, 0.05, 1e-14);
+		EXPECT_NEAR(ro.minLength,
+					std::clamp(0.35 * xtpms::estimateMinNeckRadius(mesh), 0.008, 0.0225),
+					1e-14);
 		ro.outerIter = 2;
 		ro.innerIter = 5;
 		ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro));
@@ -2814,7 +2824,7 @@ TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
 		EXPECT_GT(nv1, 0);
 	}
 
-	// AAC/nv: scale=1 auto path (targetLength<0) == explicit pre-002323d lengths.
+	// AAC/nv: scale=1 auto path (targetLength<0) == explicit 11064900 lengths.
 	{
 		auto runArm = [&](const char* tag, bool useScale) {
 			auto mesh = cyl;
@@ -2836,7 +2846,7 @@ TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
 				opts.remeshOpts.adaptiveEps = 1.0;
 				opts.remeshOpts.targetLengthScale = 1.0;
 			} else {
-				const auto d = xtpms::defaultRemeshOptions(mesh); // pre-002323d formula
+				const auto d = xtpms::defaultRemeshOptions(mesh); // 11064900 formula
 				opts.remeshOpts.targetLength = d.targetLength;
 				opts.remeshOpts.minLength = d.minLength;
 				opts.remeshOpts.adaptiveEps = 1.0;
@@ -2858,12 +2868,13 @@ TEST(RemeshDefaults, ScaleOneMatchesPreRemeshScaleSemantics) {
 			}
 			std::cout << std::setprecision(17) << "[RemeshDefaults] " << tag
 					  << " flat=" << xtpms::defaultRemeshOptions(cyl, 1.0).targetLength
+					  << " minL=" << xtpms::defaultRemeshOptions(cyl, 1.0).minLength
 					  << " nv " << nv0 << "->" << mesh.n_vertices() << " AAC " << aac0 << "->"
 					  << aac1 << "\n";
 			return std::make_tuple(int(mesh.n_vertices()), aac1);
 		};
 		const auto [nvA, aacA] = runArm("scale1_auto", true);
-		const auto [nvE, aacE] = runArm("explicit_pre002323d", false);
+		const auto [nvE, aacE] = runArm("explicit_11064900", false);
 		EXPECT_EQ(nvA, nvE);
 		EXPECT_NEAR(aacA, aacE, 1e-12);
 	}

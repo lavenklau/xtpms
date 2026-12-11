@@ -651,7 +651,25 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	std::vector<OctOrigin> octOrigin;
 	int clipFaceCounter = 0;
 
+	// A domain vertex cannot be on q=0 and q=+/-half on the same axis. The
+	// clipping caches can revisit a vertex through two boundary paths, so resolve
+	// an impossible mi+pe combination from the coordinate that was constructed.
+	auto resolveAxisFlagConflict = [&](Eigen::Vector3d &q, std::array<bool, 3> &mi,
+									   std::array<bool, 3> &pe) {
+		for (int a = 0; a < 3; ++a) {
+			if (!mi[static_cast<std::size_t>(a)] || !pe[static_cast<std::size_t>(a)])
+				continue;
+			const double dMirror = std::abs(q[a]);
+			const double dPeriodic = std::abs(std::abs(q[a]) - half[a]);
+			if (dPeriodic <= dMirror)
+				mi[static_cast<std::size_t>(a)] = false;
+			else
+				pe[static_cast<std::size_t>(a)] = false;
+		}
+	};
+
 	auto forceFlags = [&](Eigen::Vector3d &q, std::array<bool, 3> &mi, std::array<bool, 3> &pe) {
+		resolveAxisFlagConflict(q, mi, pe);
 		for (int a = 0; a < 3; ++a) {
 			if (mi[static_cast<std::size_t>(a)])
 				q[a] = 0.0; // on mirror plane world=c
@@ -672,6 +690,9 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				onPeriodic[static_cast<std::size_t>(id)][static_cast<std::size_t>(a)] ||
 				pe[static_cast<std::size_t>(a)];
 		}
+		resolveAxisFlagConflict(oct[static_cast<std::size_t>(id)],
+								onMirror[static_cast<std::size_t>(id)],
+								onPeriodic[static_cast<std::size_t>(id)]);
 		forceFlags(oct[static_cast<std::size_t>(id)], onMirror[static_cast<std::size_t>(id)],
 				   onPeriodic[static_cast<std::size_t>(id)]);
 	};

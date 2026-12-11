@@ -2049,9 +2049,13 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 		this->garbage_collection();
 	}
 
-	// ── Phase 2: dupPeriodFaces (aligned with minsurf) ──
-	// Unfold periodic-crossing faces by edge, duplicate offset vertices, so all faces lie within
-	// [0, L]. Copies inherit the source vertex's inSymLock (plus pe stamp if they land on 0/L).
+	// ── Phase 2: period open-cell (user two-phase step A) ──
+	// Edge-unfold each face once. Strict 0/L crossings are plane-cut. Non-strict:
+	// T=0 for non-period, bbox for period/bridges, BFS on matching relative offs.
+	// Do NOT cut pe@L storage bridges at c here (v16: open area 3.08→13.4,
+	// dupFaces≈2750). Do NOT pe@0+L fold (v15). FD half-star = cut faces that
+	// cross mirror L and keep [c,L] — that cut belongs in the FD clip, after OPEN
+	// has each original face once.
 	{
 		const std::size_t nv0 = this->n_vertices();
 		std::vector<std::array<double, 3>> vpos(nv0);
@@ -2067,134 +2071,393 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 		struct F3 {
 			int v[3];
 		};
-		std::vector<F3> flist;
-		flist.reserve(this->n_faces());
-		for (auto f_it = this->faces_begin(); f_it != this->faces_end(); ++f_it) {
-			auto fv = this->cfv_iter(*f_it);
-			int a = (*fv).idx();
-			++fv;
-			int b = (*fv).idx();
-			++fv;
-			int c = (*fv).idx();
-			flist.push_back({a, b, c});
-		}
+		struct Corn {
+			double p[3];
+			int src = -1;
+			int off[3] = {0, 0, 0};
+			bool isCut = false;
+		};
 
-		// Identify duplicated corners by (source vertex, lattice offset). Distinct (src,off)
-		// keys that land on the same open-cell pe point are a period-sync / canonical-key
-		// bug — do NOT weld by float position here; trace and fix the integer identity.
 		std::map<std::array<int, 4>, int> copyMap;
-		// Diagnostic only: exact landing → first (src,off,newIdx). Never used to merge.
-		// base verts use src=idx, off=(0,0,0), newIdx=idx.
-		std::map<std::array<double, 3>, std::array<int, 5>> landTrace;
-		for (std::size_t i = 0; i < nv0; ++i)
-			landTrace.emplace(vpos[i], std::array<int, 5>{static_cast<int>(i), 0, 0, 0,
-														  static_cast<int>(i)});
-		const bool tracePhase2 = (std::getenv("XTPMS_TRACE_PHASE2") != nullptr);
-
 		std::vector<std::array<double, 3>> extraV;
 		std::vector<int> extraSrc;
-		std::vector<std::array<int, 3>> extraOff;
-		int nLandConflict = 0;
+		int planeCuts = 0;
+		int bridgeMoves = 0;
+		int gaugeMismatch = 0;
 
-		for (auto& f : flist) {
-			double vnew[3][3];
-			for (int j = 0; j < 3; ++j)
-				for (int k = 0; k < 3; ++k)
-					vnew[j][k] =
-						vpos[static_cast<std::size_t>(f.v[j])][static_cast<std::size_t>(k)];
+		auto resolveId = [&](const Corn& c) -> int {
+			if (c.isCut || c.off[0] != 0 || c.off[1] != 0 || c.off[2] != 0 || c.src < 0) {
+				const std::array<int, 4> key =
+					c.isCut ? std::array<int, 4>{
+								  -3,
+								  static_cast<int>(std::llround(c.p[0] * 1e9)),
+								  static_cast<int>(std::llround(c.p[1] * 1e9)),
+								  static_cast<int>(std::llround(c.p[2] * 1e9))}
+							: std::array<int, 4>{c.src, c.off[0], c.off[1], c.off[2]};
+				auto it = copyMap.find(key);
+				if (it != copyMap.end())
+					return it->second;
+				const int newIdx = static_cast<int>(nv0 + extraV.size());
+				copyMap.emplace(key, newIdx);
+				extraV.push_back({c.p[0], c.p[1], c.p[2]});
+				extraSrc.push_back(c.src >= 0 ? c.src : 0);
+				return newIdx;
+			}
+			return c.src;
+		};
 
-			// Lattice offset (in units of L) applied to each corner while unfolding.
-			int off[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+		auto emitTris = [&](const std::vector<Corn>& poly, std::vector<F3>& out) {
+			if (poly.size() < 3)
+				return;
+			for (std::size_t t = 1; t + 1 < poly.size(); ++t) {
+				F3 nf;
+				nf.v[0] = resolveId(poly[0]);
+				nf.v[1] = resolveId(poly[t]);
+				nf.v[2] = resolveId(poly[t + 1]);
+				if (nf.v[0] != nf.v[1] && nf.v[1] != nf.v[2] && nf.v[0] != nf.v[2])
+					out.push_back(nf);
+			}
+		};
+
+		std::vector<F3> flist;
+		flist.reserve(this->n_faces() * 2);
+
+		struct ChartFace {
+			int ids[3];
+			Corn tri[3]; // relative edge-unfold, gauge T not yet applied
 			bool hasPeriod = false;
-			// Edge-based unfolding (aligned with minsurf dupPeriodFaces)
-			for (int j = 0; j < 3; ++j) {
-				int j1 = (j + 1) % 3;
-				for (int k = 0; k < 3; ++k) {
-					double ej = vnew[j1][k] - vnew[j][k];
-					if (ej < -hp[k]) {
-						vnew[j1][k] += L[k];
-						++off[j1][k];
-						hasPeriod = true;
-					} else if (ej > hp[k]) {
-						vnew[j][k] += L[k];
-						++off[j][k];
-						hasPeriod = true;
-					}
-				}
-			}
-			// Shift the whole triangle back into [0, L]
-			for (int k = 0; k < 3; ++k) {
-				double cmax = std::max({vnew[0][k], vnew[1][k], vnew[2][k]});
-				double cmin = std::min({vnew[0][k], vnew[1][k], vnew[2][k]});
-				if (cmax > L[k] + 1e-5) {
-					for (int j = 0; j < 3; ++j) {
-						vnew[j][k] -= L[k];
-						--off[j][k];
-					}
-				} else if (cmin < -1e-5) {
-					for (int j = 0; j < 3; ++j) {
-						vnew[j][k] += L[k];
-						++off[j][k];
-					}
-				}
-			}
+			bool strictCut = false;
+			bool touch499 = false;
+		};
+		std::vector<ChartFace> charts;
+		charts.reserve(this->n_faces());
 
-			if (hasPeriod) {
+		for (auto f_it = this->faces_begin(); f_it != this->faces_end(); ++f_it) {
+			auto fv = this->cfv_iter(*f_it);
+			ChartFace cf;
+			cf.ids[0] = (*fv).idx();
+			++fv;
+			cf.ids[1] = (*fv).idx();
+			++fv;
+			cf.ids[2] = (*fv).idx();
+			for (int j = 0; j < 3; ++j) {
+				cf.tri[j].src = cf.ids[j];
+				for (int k = 0; k < 3; ++k)
+					cf.tri[j].p[k] = vpos[static_cast<std::size_t>(cf.ids[j])]
+										 [static_cast<std::size_t>(k)];
+				if (cf.ids[j] == 499)
+					cf.touch499 = true;
+			}
+			for (int j = 0; j < 3; ++j) {
+				const int j1 = (j + 1) % 3;
+				for (int k = 0; k < 3; ++k) {
+					const double ej = cf.tri[j1].p[k] - cf.tri[j].p[k];
+					if (ej < -hp[k]) {
+						cf.tri[j1].p[k] += L[k];
+						++cf.tri[j1].off[k];
+						cf.hasPeriod = true;
+					} else if (ej > hp[k]) {
+						cf.tri[j].p[k] += L[k];
+						++cf.tri[j].off[k];
+						cf.hasPeriod = true;
+					}
+				}
+			}
+			for (int axis = 0; axis < 3; ++axis) {
+				double cmax = -1e300, cmin = 1e300;
 				for (int j = 0; j < 3; ++j) {
-					if (off[j][0] == 0 && off[j][1] == 0 && off[j][2] == 0)
-						continue; // corner stays on its source vertex
-					const int src = f.v[j];
-					const std::array<int, 4> key = {src, off[j][0], off[j][1], off[j][2]};
-					auto it = copyMap.find(key);
-					if (it != copyMap.end()) {
-						f.v[j] = it->second;
-					} else {
-						const std::array<double, 3> P = {vnew[j][0], vnew[j][1], vnew[j][2]};
-						int newIdx = static_cast<int>(nv0 + extraV.size());
-						copyMap.emplace(key, newIdx);
-						extraV.push_back(P);
-						extraSrc.push_back(src);
-						extraOff.push_back({off[j][0], off[j][1], off[j][2]});
-						f.v[j] = newIdx;
-						auto lit = landTrace.find(P);
-						if (lit != landTrace.end()) {
-							++nLandConflict;
-							const auto& a = lit->second; // src0,ox,oy,oz,idx
-							const int s0 = a[0];
-							const bool s0ok = s0 >= 0 && static_cast<std::size_t>(s0) < nv0;
-							const bool s1ok = src >= 0 && static_cast<std::size_t>(src) < nv0;
-							std::cerr << "[phase2] LAND-CONFLICT P=(" << P[0] << "," << P[1]
-									  << "," << P[2] << ") first=(src=" << a[0] << " off=("
-									  << a[1] << "," << a[2] << "," << a[3] << ") idx=" << a[4]
-									  << ") second=(src=" << src << " off=(" << off[j][0] << ","
-									  << off[j][1] << "," << off[j][2] << ") idx=" << newIdx
-									  << ")";
-							if (s0ok)
-								std::cerr << " src0Pos=(" << vpos[static_cast<std::size_t>(s0)][0]
-										  << "," << vpos[static_cast<std::size_t>(s0)][1] << ","
-										  << vpos[static_cast<std::size_t>(s0)][2] << ")";
-							if (s1ok)
-								std::cerr << " src1Pos=("
-										  << vpos[static_cast<std::size_t>(src)][0] << ","
-										  << vpos[static_cast<std::size_t>(src)][1] << ","
-										  << vpos[static_cast<std::size_t>(src)][2] << ")";
-							std::cerr << "\n";
-						} else {
-							landTrace.emplace(P, std::array<int, 5>{src, off[j][0], off[j][1],
-																	off[j][2], newIdx});
+					cmax = std::max(cmax, cf.tri[j].p[axis]);
+					cmin = std::min(cmin, cf.tri[j].p[axis]);
+				}
+				if ((cmax > L[axis] + 1e-5 && cmin < L[axis] - 1e-5) ||
+					(cmin < -1e-5 && cmax > 1e-5))
+					cf.strictCut = true;
+			}
+			charts.push_back(cf);
+		}
+
+		// ---- Strict-crossing faces: plane-cut (continuous chart), then bbox fold.
+		for (const auto& cf : charts) {
+			if (!cf.strictCut)
+				continue;
+			std::vector<std::vector<Corn>> queue{{cf.tri[0], cf.tri[1], cf.tri[2]}};
+			for (int axis = 0; axis < 3; ++axis) {
+				std::vector<std::vector<Corn>> next;
+				next.reserve(queue.size() * 2);
+				for (auto& poly : queue) {
+					double cmax = -1e300, cmin = 1e300;
+					for (const auto& c : poly) {
+						cmax = std::max(cmax, c.p[axis]);
+						cmin = std::min(cmin, c.p[axis]);
+					}
+					const bool strictL = (cmax > L[axis] + 1e-5 && cmin < L[axis] - 1e-5);
+					const bool strict0 = (cmin < -1e-5 && cmax > 1e-5);
+					if (!strictL && !strict0) {
+						next.push_back(std::move(poly));
+						continue;
+					}
+					const double cut = strictL ? L[axis] : 0.0;
+					auto interp = [&](const Corn& a, const Corn& b) {
+						const double da = a.p[axis] - cut, db = b.p[axis] - cut;
+						const double t = da / (da - db);
+						Corn q;
+						q.isCut = true;
+						q.src = (a.src >= 0) ? a.src : b.src;
+						for (int d = 0; d < 3; ++d) {
+							q.p[d] = a.p[d] + t * (b.p[d] - a.p[d]);
+							q.off[d] = 0;
 						}
-						if (tracePhase2) {
-							std::cerr << "[phase2] copy src=" << src << " off=(" << off[j][0]
-									  << "," << off[j][1] << "," << off[j][2] << ") -> idx="
-									  << newIdx << " P=(" << P[0] << "," << P[1] << "," << P[2]
-									  << ")\n";
+						q.p[axis] = cut;
+						return q;
+					};
+					std::vector<Corn> lo, hi;
+					const int n = static_cast<int>(poly.size());
+					for (int j = 0; j < n; ++j) {
+						const Corn& a = poly[static_cast<std::size_t>(j)];
+						const Corn& b = poly[static_cast<std::size_t>((j + 1) % n)];
+						const bool aLo = a.p[axis] < cut - 1e-15;
+						const bool aHi = a.p[axis] > cut + 1e-15;
+						const bool aOn = !aLo && !aHi;
+						const bool bLo = b.p[axis] < cut - 1e-15;
+						const bool bHi = b.p[axis] > cut + 1e-15;
+						if (aLo || aOn)
+							lo.push_back(a);
+						if (aHi || aOn)
+							hi.push_back(a);
+						if ((aLo && bHi) || (aHi && bLo)) {
+							Corn q = interp(a, b);
+							lo.push_back(q);
+							hi.push_back(q);
+						}
+					}
+					auto shiftPoly = [&](std::vector<Corn> piece, int dir) {
+						if (dir != 0) {
+							for (auto& c : piece) {
+								c.p[axis] += dir * L[axis];
+								c.off[axis] += dir;
+							}
+						}
+						return piece;
+					};
+					if (cut == L[axis]) {
+						if (lo.size() >= 3)
+							next.push_back(shiftPoly(std::move(lo), 0));
+						if (hi.size() >= 3)
+							next.push_back(shiftPoly(std::move(hi), -1));
+					} else {
+						if (hi.size() >= 3)
+							next.push_back(shiftPoly(std::move(hi), 0));
+						if (lo.size() >= 3)
+							next.push_back(shiftPoly(std::move(lo), +1));
+					}
+					++planeCuts;
+				}
+				queue.swap(next);
+			}
+			for (auto& poly : queue) {
+				if (poly.size() < 3)
+					continue;
+				for (int axis = 0; axis < 3; ++axis) {
+					double cmax = -1e300, cmin = 1e300;
+					for (const auto& c : poly) {
+						cmax = std::max(cmax, c.p[axis]);
+						cmin = std::min(cmin, c.p[axis]);
+					}
+					if (cmax > L[axis] + 1e-5) {
+						for (auto& c : poly) {
+							c.p[axis] -= L[axis];
+							--c.off[axis];
+						}
+					} else if (cmin < -1e-5) {
+						for (auto& c : poly) {
+							c.p[axis] += L[axis];
+							++c.off[axis];
 						}
 					}
 				}
+				emitTris(poly, flist);
 			}
 		}
 
-		// Rebuild mesh; re-attach inSymLock (clear drops vertex properties).
+		// ---- Non-strict faces: edge-consistent gauge T (shared edge ⇒ same abs off).
+		std::vector<int> nsIdx;
+		nsIdx.reserve(charts.size());
+		for (int i = 0; i < static_cast<int>(charts.size()); ++i)
+			if (!charts[static_cast<std::size_t>(i)].strictCut)
+				nsIdx.push_back(i);
+		const int nNs = static_cast<int>(nsIdx.size());
+		std::map<std::pair<int, int>, std::vector<int>> edgeToNs;
+		for (int ii = 0; ii < nNs; ++ii) {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[ii])];
+			for (int e = 0; e < 3; ++e) {
+				int a = cf.ids[e], b = cf.ids[(e + 1) % 3];
+				if (a > b)
+					std::swap(a, b);
+				edgeToNs[{a, b}].push_back(ii);
+			}
+		}
+		std::vector<std::array<int, 3>> T(static_cast<std::size_t>(nNs), {0, 0, 0});
+		std::vector<char> assigned(static_cast<std::size_t>(nNs), 0);
+
+		auto cornerOf = [&](int nsIi, int src) -> int {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[nsIi])];
+			for (int j = 0; j < 3; ++j)
+				if (cf.ids[j] == src)
+					return j;
+			return -1;
+		};
+		auto absOff = [&](int nsIi, int corner, int ax) -> int {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[nsIi])];
+			return cf.tri[corner].off[ax] +
+				   T[static_cast<std::size_t>(nsIi)][static_cast<std::size_t>(ax)];
+		};
+		// Propagate T only across edges whose endpoints have the *same relative
+		// unfold offs* in both faces. A bridge unfolded to L has off=+1 on the
+		// former z≈0 verts; the true 0-side face still has off=0 on those src
+		// ids — that shared storage edge is a chart seam, not a gauge constraint.
+		// Matching across the seam floods −L into the L-side star (pe@L skip and
+		// per-face bbox −L are the single-face versions of the same mistake).
+		auto relOffEq = [&](int ii, int jj, int src) -> bool {
+			const int ci = cornerOf(ii, src);
+			const int cj = cornerOf(jj, src);
+			if (ci < 0 || cj < 0)
+				return false;
+			const auto& a = charts[static_cast<std::size_t>(nsIdx[ii])].tri[ci];
+			const auto& b = charts[static_cast<std::size_t>(nsIdx[jj])].tri[cj];
+			return a.off[0] == b.off[0] && a.off[1] == b.off[1] && a.off[2] == b.off[2];
+		};
+		auto propagateFrom = [&](int seedIi) {
+			std::queue<int> q;
+			q.push(seedIi);
+			while (!q.empty()) {
+				const int ii = q.front();
+				q.pop();
+				const auto& cf = charts[static_cast<std::size_t>(nsIdx[ii])];
+				for (int e = 0; e < 3; ++e) {
+					int a = cf.ids[e], b = cf.ids[(e + 1) % 3];
+					int ea = a, eb = b;
+					if (ea > eb)
+						std::swap(ea, eb);
+					const auto eit = edgeToNs.find({ea, eb});
+					if (eit == edgeToNs.end())
+						continue;
+					for (int jj : eit->second) {
+						if (jj == ii)
+							continue;
+						if (!relOffEq(ii, jj, a) || !relOffEq(ii, jj, b))
+							continue; // chart seam (distinct period images)
+						std::array<int, 3> want{{0, 0, 0}};
+						bool got = false;
+						bool ok = true;
+						for (int src : {a, b}) {
+							const int ci = cornerOf(ii, src);
+							const int cj = cornerOf(jj, src);
+							if (ci < 0 || cj < 0) {
+								ok = false;
+								break;
+							}
+							std::array<int, 3> cand{{0, 0, 0}};
+							for (int ax = 0; ax < 3; ++ax)
+								cand[static_cast<std::size_t>(ax)] =
+									absOff(ii, ci, ax) -
+									charts[static_cast<std::size_t>(nsIdx[jj])]
+										.tri[cj]
+										.off[ax];
+							if (!got) {
+								want = cand;
+								got = true;
+							} else if (want != cand) {
+								ok = false;
+								break;
+							}
+						}
+						if (!ok || !got) {
+							++gaugeMismatch;
+							continue;
+						}
+						if (!assigned[static_cast<std::size_t>(jj)]) {
+							T[static_cast<std::size_t>(jj)] = want;
+							assigned[static_cast<std::size_t>(jj)] = 1;
+							if (charts[static_cast<std::size_t>(nsIdx[jj])].hasPeriod)
+								++bridgeMoves;
+							q.push(jj);
+						} else if (T[static_cast<std::size_t>(jj)] != want) {
+							++gaugeMismatch;
+						}
+					}
+				}
+			}
+		};
+
+		auto bboxT = [&](int nsIi) -> std::array<int, 3> {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[nsIi])];
+			std::array<int, 3> t{{0, 0, 0}};
+			for (int ax = 0; ax < 3; ++ax) {
+				double cmax = -1e300, cmin = 1e300;
+				for (int j = 0; j < 3; ++j) {
+					cmax = std::max(cmax, cf.tri[j].p[ax]);
+					cmin = std::min(cmin, cf.tri[j].p[ax]);
+				}
+				if (cmax > L[ax] + 1e-5)
+					t[static_cast<std::size_t>(ax)] = -1;
+				else if (cmin < -1e-5)
+					t[static_cast<std::size_t>(ax)] = +1;
+			}
+			return t;
+		};
+		// Seed one face per connected chart component, then let BFS assign every
+		// neighbor. Seeding all faces first disables the propagation entirely and
+		// leaves shared edges on different periodic images (gaugeMismatch > 0).
+		for (int ii = 0; ii < nNs; ++ii) {
+			if (assigned[static_cast<std::size_t>(ii)])
+				continue;
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[ii])];
+			if (!cf.hasPeriod) {
+				T[static_cast<std::size_t>(ii)] = {0, 0, 0};
+			} else {
+				T[static_cast<std::size_t>(ii)] = bboxT(ii);
+				++bridgeMoves;
+			}
+			assigned[static_cast<std::size_t>(ii)] = 1;
+			propagateFrom(ii);
+		}
+
+		for (int ii = 0; ii < nNs; ++ii) {
+			const int ci = nsIdx[ii];
+			auto cf = charts[static_cast<std::size_t>(ci)];
+			const auto& t = T[static_cast<std::size_t>(ii)];
+			for (int j = 0; j < 3; ++j) {
+				for (int ax = 0; ax < 3; ++ax) {
+					cf.tri[j].p[ax] += t[static_cast<std::size_t>(ax)] * L[ax];
+					cf.tri[j].off[ax] += t[static_cast<std::size_t>(ax)];
+				}
+			}
+			if (tracePe499 && cf.touch499) {
+				std::cerr << "[trace499] gaugeEmit ids=" << cf.ids[0] << "," << cf.ids[1]
+						  << "," << cf.ids[2] << " T=" << t[0] << "," << t[1] << "," << t[2]
+						  << " hasPeriod=" << (cf.hasPeriod ? 1 : 0) << " resolved=";
+				for (int j = 0; j < 3; ++j)
+					std::cerr << resolveId(cf.tri[j]) << "(src" << cf.tri[j].src << ",off"
+							  << cf.tri[j].off[0] << cf.tri[j].off[1] << cf.tri[j].off[2]
+							  << ") ";
+				std::cerr << "\n";
+			}
+			emitTris({cf.tri[0], cf.tri[1], cf.tri[2]}, flist);
+		}
+
+		if (tracePe499) {
+			int f499 = 0;
+			for (const auto& f : flist)
+				if (f.v[0] == 499 || f.v[1] == 499 || f.v[2] == 499)
+					++f499;
+			std::cerr << "[trace499] Phase2 planeCuts=" << planeCuts
+					  << " bridgeMoves=" << bridgeMoves << " gaugeMismatch=" << gaugeMismatch
+					  << " outFaces=" << flist.size() << " facesUsingIdx499=" << f499 << "\n";
+		} else
+			std::cerr << "[splitUnitCell] periodPlaneCuts=" << planeCuts
+					  << " bridgeMoves=" << bridgeMoves << " gaugeMismatch=" << gaugeMismatch
+					  << " outFaces=" << flist.size() << "\n";
+
 		this->clear();
 		if (haveLock) {
 			if (!this->get_property_handle(lockProp, "v:inSymLock"))
@@ -2229,9 +2492,8 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 			}
 		}
 		int skippedDegenerate = 0;
+		int complexFail = 0;
 		for (const auto& f : flist) {
-			// A repeated index would make add_face insert a self-loop edge and corrupt the
-			// half-edge structure.
 			if (f.v[0] == f.v[1] || f.v[1] == f.v[2] || f.v[2] == f.v[0]) {
 				++skippedDegenerate;
 				continue;
@@ -2239,25 +2501,25 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 			auto fh = this->add_face(vh[static_cast<std::size_t>(f.v[0])],
 									 vh[static_cast<std::size_t>(f.v[1])],
 									 vh[static_cast<std::size_t>(f.v[2])]);
-			if (!fh.is_valid())
-				this->add_face(vh[static_cast<std::size_t>(f.v[0])],
-							   vh[static_cast<std::size_t>(f.v[2])],
-							   vh[static_cast<std::size_t>(f.v[1])]);
+			if (!fh.is_valid()) {
+				fh = this->add_face(vh[static_cast<std::size_t>(f.v[0])],
+									vh[static_cast<std::size_t>(f.v[2])],
+									vh[static_cast<std::size_t>(f.v[1])]);
+				if (!fh.is_valid())
+					++complexFail;
+			}
 		}
-		if (skippedDegenerate > 0) {
-			std::cerr << "[splitUnitCell] skipped " << skippedDegenerate
-					  << " degenerate face(s) with repeated vertices\n";
+		if (skippedDegenerate > 0 || complexFail > 0) {
+			std::cerr << "[splitUnitCell] skippedDegenerate=" << skippedDegenerate
+					  << " complexFail=" << complexFail << "\n";
 		}
-		if (nLandConflict > 0)
-			std::cerr << "[splitUnitCell] phase2 land-conflicts=" << nLandConflict
-					  << " (distinct src/offset, same open-cell landing)\n";
 		if (haveLock) {
 			int nLocked = 0;
 			for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it)
 				if (getLock(*v_it))
 					++nLocked;
 			std::cerr << "[splitUnitCell] restored inSymLock on " << nLocked << "/"
-					  << this->n_vertices() << " verts (phase1 inherit + phase2 copy)\n";
+					  << this->n_vertices() << " verts\n";
 		}
 	}
 }

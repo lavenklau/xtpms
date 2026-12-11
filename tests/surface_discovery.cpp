@@ -411,38 +411,36 @@ LevelSetFunc makeSkeleton(Rng& rng, double L, bool cubicOh, int* nNodesOut, int*
 				rng.uniform(lo + 0.10 * L, hi - 0.08 * L),
 				rng.uniform(lo + 0.10 * L, hi - 0.08 * L))));
 	} else {
-		// Eighth FD: q_i >= 0 ⇒ p ∈ [L/2, L]^3.
-		nodes.emplace_back(lo, lo, lo);
-		nodes.emplace_back(mid, lo, lo);
-		nodes.emplace_back(lo, mid, lo);
-		nodes.emplace_back(lo, lo, mid);
-		nodes.emplace_back(mid, mid, lo);
-		nodes.emplace_back(mid, lo, mid);
-		nodes.emplace_back(lo, mid, mid);
-		nodes.emplace_back(hi, mid, mid);
-		nodes.emplace_back(mid, hi, mid);
-		nodes.emplace_back(mid, mid, hi);
-		nodes.emplace_back(hi, lo, lo);
-		nodes.emplace_back(lo, hi, lo);
-		nodes.emplace_back(lo, lo, hi);
-		const int nInt = rng.uniformInt(2, 7);
-		for (int i = 0; i < nInt; ++i) {
-			nodes.emplace_back(rng.uniform(lo + 0.05 * L, hi - 0.02 * L),
-							   rng.uniform(lo + 0.05 * L, hi - 0.02 * L),
-							   rng.uniform(lo + 0.05 * L, hi - 0.02 * L));
-		}
+		// Eighth FD: q_i >= 0 ⇒ p ∈ [L/2, L]^3. Same starvation class as the old Oh
+		// graph: a dense random spanning tree + thin tubes yields MC empty/multicomp
+		// almost always (11064900 tasks 61–80 never ACCEPTED; rerun task 61 EXHAUSTED
+		// with mc_empty_or_bnd≈398 + mc_multicomp≈389 / 800). Keep the FD sparse and
+		// period-pinned; the 8 centre-mirror copies in the level set then glue into
+		// one remeshable mmm network.
+		nodes.emplace_back(lo, lo, lo);		 // cell centre
+		nodes.emplace_back(mid, lo, lo);		 // +x axis mid
+		nodes.emplace_back(lo, mid, lo);		 // +y
+		nodes.emplace_back(lo, lo, mid);		 // +z
+		nodes.emplace_back(hi, mid, mid);	 // +x period face
+		nodes.emplace_back(mid, hi, mid);	 // +y period face
+		nodes.emplace_back(mid, mid, hi);	 // +z period face
+		if (rng.bernoulli(0.40))
+			nodes.emplace_back(rng.uniform(lo + 0.12 * L, hi - 0.08 * L),
+							   rng.uniform(lo + 0.12 * L, hi - 0.08 * L),
+							   rng.uniform(lo + 0.12 * L, hi - 0.08 * L));
 	}
 	*nNodesOut = int(nodes.size());
 
-	// Spanning tree + a few extras. Oh: also pin centre→period node so the 48-orbit
-	// glues into one periodic network.
+	// Spanning tree + a few extras. Oh/1_8: pin centre→period so the group orbit
+	// glues into one periodic network (not hair / disconnected tubes).
 	std::vector<Seg> segs;
 	std::vector<int> order(nodes.size());
 	std::iota(order.begin(), order.end(), 0);
 	std::shuffle(order.begin(), order.end(), rng.gen);
-	// Oh: thick tubes so the 48-orbit merges into a remeshable network (not hair).
-	const double rLo = cubicOh ? 0.12 * L : 0.07 * L;
-	const double rHi = cubicOh ? 0.20 * L : 0.12 * L;
+	// Thick enough that MC @64 merges junctions after the mirror orbit, but not so
+	// fat that warm coarsen cannot stay under the seed face budget.
+	const double rLo = cubicOh ? 0.12 * L : 0.09 * L;
+	const double rHi = cubicOh ? 0.20 * L : 0.14 * L;
 	for (std::size_t i = 1; i < order.size(); ++i) {
 		const int u = order[i - 1], v = order[i];
 		segs.push_back({nodes[std::size_t(u)], nodes[std::size_t(v)], rng.uniform(rLo, rHi)});
@@ -452,20 +450,21 @@ LevelSetFunc makeSkeleton(Rng& rng, double L, bool cubicOh, int* nNodesOut, int*
 		segs.push_back({nodes[0], nodes[2], rng.uniform(0.11 * L, 0.15 * L)});
 		segs.push_back({nodes[1], nodes[2], rng.uniform(0.10 * L, 0.14 * L)});
 	} else {
-		for (int pf : {7, 8, 9}) {
-			segs.push_back({nodes[0], nodes[std::size_t(pf)], rng.uniform(0.07 * L, 0.11 * L)});
-			segs.push_back({nodes[std::size_t(pf)], nodes[std::size_t(4 + (pf - 7))],
-							rng.uniform(0.06 * L, 0.10 * L)});
+		// Pin centre → each period-face node (indices 4,5,6); axis mids (1..3) bridge.
+		for (int pf : {4, 5, 6}) {
+			segs.push_back({nodes[0], nodes[std::size_t(pf)], rng.uniform(0.10 * L, 0.14 * L)});
+			segs.push_back({nodes[std::size_t(pf - 3)], nodes[std::size_t(pf)],
+							rng.uniform(0.09 * L, 0.13 * L)});
 		}
 	}
-	const int extra = cubicOh ? rng.uniformInt(0, 1) : rng.uniformInt(2, 6);
+	const int extra = cubicOh ? rng.uniformInt(0, 1) : rng.uniformInt(0, 2);
 	for (int e = 0; e < extra; ++e) {
 		const int u = rng.uniformInt(0, int(nodes.size()) - 1);
 		const int v = rng.uniformInt(0, int(nodes.size()) - 1);
 		if (u == v)
 			continue;
 		segs.push_back({nodes[std::size_t(u)], nodes[std::size_t(v)],
-						rng.uniform(cubicOh ? 0.10 * L : 0.06 * L, cubicOh ? 0.15 * L : 0.11 * L)});
+						rng.uniform(cubicOh ? 0.10 * L : 0.09 * L, cubicOh ? 0.15 * L : 0.14 * L)});
 	}
 	*nSegsOut = int(segs.size());
 
@@ -563,11 +562,14 @@ struct LibEntry {
 	double aac = std::numeric_limits<double>::quiet_NaN();
 };
 
-// Remesh sizing = defaultRemeshOptions only (flat=meanPeriod*0.1*scale, min=10%*flat,
-// adaptEps=1). Scale is the sole knob (XTPMS_REMESH_SCALE / --remesh-scale).
+// Remesh sizing = defaultRemeshOptions only (array 11064900):
+//   flat = 0.05·meanPeriod·scale
+//   minL = clamp(0.35·neck, 0.008·P, 0.0225·P)·scale
+//   adaptEps = 1
+// Scale is the sole knob (XTPMS_REMESH_SCALE / --remesh-scale).
 struct AdaptiveSizing {
-	double flatLen{0.1};
-	double minLen{0.01};
+	double flatLen{0.05};
+	double minLen{0.008};
 	double adaptiveEps{1.0};
 	double scale{1.0};
 };
@@ -619,12 +621,13 @@ bool warmRemeshOrbit(xtpms::PeriodicTriMesh& mesh, xtpms::OrthoSymmetryMode orth
 	return orbitExpand(mesh, ortho, nullptr);
 }
 
-// Back-compat wrapper used by library build (uniform-ish, still adaptive).
+// Back-compat wrapper used by library build (flat from caller; min via neck clamp @ scale=1).
 bool warmRemeshOrbit(xtpms::PeriodicTriMesh& mesh, xtpms::OrthoSymmetryMode ortho,
 					 xtpms::RemeshSymmetry remeshSym, double flatLength) {
+	const auto ro = xtpms::defaultRemeshOptions(mesh, 1.0);
 	AdaptiveSizing s;
 	s.flatLen = flatLength;
-	s.minLen = 0.1 * flatLength; // match defaultRemeshOptions min ratio
+	s.minLen = ro.minLength;
 	s.adaptiveEps = 1.0;
 	return warmRemeshOrbit(mesh, ortho, remeshSym, s);
 }
@@ -773,33 +776,9 @@ int countPeriodicComponents(xtpms::PeriodicTriMesh& mesh) {
 	return mesh.countFaceComponents();
 }
 
-/// Robust min local thickness proxy: 5th percentile of 1/|H| over verts with |H| large
-/// enough to be neck-like, clamped to edge-length scale.
-double estimateMinNeckRadius(const xtpms::PeriodicTriMesh& mesh, double L) {
-	auto geom = xtpms::computeVertexGeometry(mesh);
-	std::vector<double> radii;
-	radii.reserve(mesh.n_vertices());
-	for (std::size_t i = 0; i < mesh.n_vertices(); ++i) {
-		const double H = geom.vrings[i].H;
-		const double A = geom.vertexAreas[static_cast<int>(i)];
-		if (!(A > 0) || !std::isfinite(H))
-			continue;
-		const double ah = std::abs(H);
-		if (ah < 1.0) // ignore flat regions (radius > 1)
-			continue;
-		radii.push_back(1.0 / ah);
-	}
-	double minEdge = L;
-	for (auto eh : mesh.edges()) {
-		const double len = mesh.calc_edge_length(eh);
-		if (len > 1e-12)
-			minEdge = std::min(minEdge, len);
-	}
-	if (radii.empty())
-		return std::max(0.04 * L, 0.5 * minEdge);
-	std::sort(radii.begin(), radii.end());
-	const double r = radii[std::size_t(0.05 * double(radii.size()))];
-	return std::clamp(r, 0.5 * minEdge, 0.25 * L);
+/// Robust min local thickness proxy — shared with PeriodicRemesh::estimateMinNeckRadius.
+double estimateMinNeckRadius(const xtpms::PeriodicTriMesh& mesh, double /*L*/) {
+	return xtpms::estimateMinNeckRadius(mesh);
 }
 
 double chooseTargetLength(double neckRadius, double L) {
@@ -1463,10 +1442,12 @@ const char* tryBuildSeedMesh(SeedSpec& spec, const Vec3d& hp, double L, int mcRe
 	if (countPeriodicComponents(raw) != 1)
 		return "mc_multicomp";
 	mesh = raw;
-	const bool ohSkeleton = spec.cubicOh && spec.family == "skeleton";
-	// Oh skeleton MC is already group-invariant; skip early Cubic48 rebuild (it only
-	// densifies mirror locks). Fourier / 1_8 keep the standard orbit-then-warm path.
-	if (!ohSkeleton) {
+	const bool skeleton = spec.family == "skeleton";
+	const bool ohSkeleton = spec.cubicOh && skeleton;
+	// Skeleton MC already carries the group orbit in the level set (Oh: 48, 1_8: 8
+	// centre mirrors). Skip the early rebuild that only densifies locks; Fourier keeps
+	// the standard orbit-then-warm path.
+	if (!skeleton) {
 		if (!orbitExpand(mesh, ortho, nullptr))
 			return "orbit_fail";
 		if (countPeriodicComponents(mesh) != 1)
@@ -1478,10 +1459,12 @@ const char* tryBuildSeedMesh(SeedSpec& spec, const Vec3d& hp, double L, int mcRe
 		return "topo_pre";
 	const double neck = estimateMinNeckRadius(mesh, L);
 	const AdaptiveSizing sizing = chooseAdaptiveSizing(mesh, remeshScaleFromEnv());
-	// Oh skeleton: MC is already group-invariant. Orbit-rebuild first (exact Oh cell),
-	// then uniform-coarsen under Cubic locks at the same flat (h must not exceed flat).
-	// adaptiveEps=0 only for this coarsen; ADC uses adaptEps=1 via defaultRemeshOptions.
-	if (ohSkeleton) {
+	// Skeleton: orbit-rebuild first, then *uniform* coarsen (adaptiveEps=0) under the
+	// matching locks so thick tube MC stays under the face budget. ADC still uses
+	// adaptEps=1 via defaultRemeshOptions. Fourier keeps warmRemeshOrbit.
+	// Oh skeleton coarsen h = 0.08·meanPeriod·scale (11064900 used 0.08 @ scale=1);
+	// minLength still from defaultRemeshOptions (also ·scale). Non-Oh skeleton uses flat.
+	if (skeleton) {
 		if (!orbitExpand(mesh, ortho, nullptr))
 			return "orbit_fail";
 		if (countPeriodicComponents(mesh) != 1)
@@ -1491,8 +1474,9 @@ const char* tryBuildSeedMesh(SeedSpec& spec, const Vec3d& hp, double L, int mcRe
 		warm0.mode = ortho;
 		warm0.rebuild(mesh, nullptr);
 		xtpms::RemeshOptions ro;
-		ro.symmetry = xtpms::RemeshSymmetry::Cubic;
-		ro.targetLength = sizing.flatLen;
+		ro.symmetry = ohSkeleton ? xtpms::RemeshSymmetry::Cubic : remeshSym;
+		ro.targetLength =
+			ohSkeleton ? xtpms::ohSkeletonCoarsenLength(L, sizing.scale) : sizing.flatLen;
 		ro.minLength = sizing.minLen;
 		ro.adaptiveEps = 0.0;
 		ro.outerIter = 6;
@@ -1703,6 +1687,7 @@ int main(int argc, char** argv) {
 	bool doRerun = false;
 	bool libOnly = false;
 	bool confirmPinch = false;
+	bool probeSkeletonSeeds = false;
 	bool enumSeeds = false;
 	bool verifySplit = false;
 	bool benchAdaptive = false;
@@ -1717,6 +1702,8 @@ int main(int argc, char** argv) {
 			libOnly = true;
 		if (a == "--confirm-pinchoff")
 			confirmPinch = true;
+		if (a == "--probe-skeleton-seeds")
+			probeSkeletonSeeds = true;
 		if (a == "--enum-seeds")
 			enumSeeds = true;
 		if (a == "--verify-split") {
@@ -1774,6 +1761,56 @@ int main(int argc, char** argv) {
 	}
 	if (enumSeeds)
 		return runEnumSeeds(hp, L, mcRes, targetPerSym, maxAttemptsFactor);
+
+	if (probeSkeletonSeeds) {
+		// Regression for skeleton seed starvation (Oh was fixed earlier; 1_8 hit the
+		// same class — 800 attempts all mc_empty/multicomp on array 11064900 / rerun
+		// 11071997 task 61). Require ACCEPTED within a modest attempt budget; no ADC.
+		const int tasks[] = {61, 21}; // 1_8_skeleton_001, Oh48_skeleton_001
+		const int maxAttempts = 200;
+		int fails = 0;
+		for (int tid : tasks) {
+			SeedSpec plan;
+			if (!planParallelTask(tid, plan) || plan.family != "skeleton") {
+				std::cout << "[probe-skel] FAIL task=" << tid << " plan\n";
+				++fails;
+				continue;
+			}
+			bool ok = false;
+			std::unordered_map<std::string, int> rejects;
+			const std::uint32_t base = parallelBaseSeed(plan.cubicOh);
+			const std::uint32_t famTag = 91u;
+			for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+				SeedSpec spec = plan;
+				spec.attempt = attempt;
+				spec.rngSeed = base + std::uint32_t(plan.task) * 100003u +
+							   std::uint32_t(attempt) * 9973u + famTag;
+				xtpms::PeriodicTriMesh probe;
+				const char* why = tryBuildSeedMesh(spec, hp, L, mcRes, probe);
+				if (why) {
+					++rejects[why];
+					if (attempt < 5 || attempt % 25 == 0)
+						std::cout << "[probe-skel] " << plan.id << " attempt=" << attempt
+								  << " reject=" << why << "\n";
+					continue;
+				}
+				std::cout << "[probe-skel] " << plan.id << " ACCEPTED attempt=" << attempt
+						  << " g0=" << spec.g0 << " neck=" << spec.neck
+						  << " nv=" << probe.n_vertices() << " nSegs=" << spec.nSegs << "\n";
+				ok = true;
+				break;
+			}
+			if (!ok) {
+				std::cout << "[probe-skel] FAIL " << plan.id << " EXHAUSTED rejects:";
+				for (const auto& kv : rejects)
+					std::cout << " " << kv.first << "=" << kv.second;
+				std::cout << "\n";
+				++fails;
+			}
+		}
+		std::cout << "[probe-skel] done fails=" << fails << "\n";
+		return fails == 0 ? 0 : 1;
+	}
 
 	if (confirmPinch) {
 		// Re-run remesh/rebuild on the known pinch-off seeds; require ncomp==1.

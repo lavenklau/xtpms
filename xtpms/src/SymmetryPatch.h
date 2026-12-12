@@ -1608,23 +1608,13 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	const int nG = static_cast<int>(group.size());
 	auto reduceStab = [&](int i, symmetry_detail::GEl g) {
 		const auto &mi = onMirror[static_cast<std::size_t>(i)];
-		const auto &pe = onPeriodic[static_cast<std::size_t>(i)];
 		const auto &di = onDiag[static_cast<std::size_t>(i)];
+		// Periodic faces are not point-group stabilizers. Their +/- images are
+		// distinct cover points and must be identified only by periodFoldAxis().
 		// Axis mirrors: force the image sign on each mirrored domain axis to +1
 		// (matches classic Eighth reduceMirror; q[a]==0 so the point is unchanged).
 		for (int a = 0; a < 3; ++a) {
 			if (!mi[static_cast<std::size_t>(a)])
-				continue;
-			for (int j = 0; j < 3; ++j)
-				if (g.perm[static_cast<std::size_t>(j)] == a)
-					g.sign[static_cast<std::size_t>(j)] = 1;
-		}
-		// Period faces: same stabilizer reduction as mirrors. Emitting only the +
-		// pe orthant places verts at L; L/0 then becomes a no-op for tagged pe and
-		// cannot leave a 0↔L slit. Multi-axis pe (ridges/corners) folds all pe
-		// axes together — matching periodFold's all-axes force.
-		for (int a = 0; a < 3; ++a) {
-			if (!pe[static_cast<std::size_t>(a)])
 				continue;
 			for (int j = 0; j < 3; ++j)
 				if (g.perm[static_cast<std::size_t>(j)] == a)
@@ -1637,9 +1627,9 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			changed = false;
 			auto tryComp = [&](const symmetry_detail::GEl &gen) {
 				auto cand = symmetry_detail::composeGel(g, gen);
-				// Re-apply + sign on mirrored / period axes after composition.
+				// Re-apply + sign on true mirror axes after composition.
 				for (int a = 0; a < 3; ++a) {
-					if (!mi[static_cast<std::size_t>(a)] && !pe[static_cast<std::size_t>(a)])
+					if (!mi[static_cast<std::size_t>(a)])
 						continue;
 					for (int j = 0; j < 3; ++j)
 						if (cand.perm[static_cast<std::size_t>(j)] == a)

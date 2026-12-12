@@ -9,7 +9,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
+#include <limits>
+#include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -20,6 +24,7 @@
 #include "MarchingCubes.h"
 #include "PeriodicRemesh.h"
 #include "AsymptoticConductivity.h"
+#include "SymmetryPatch.h"
 
 #ifndef XTPMS_TEST_STL_PATH
 #define XTPMS_TEST_STL_PATH R"(tests/data/test_input.stl)"
@@ -33,6 +38,18 @@
 namespace {
 
 using Vec3d = xtpms::PeriodicTriMesh::Vec3d;
+
+// Portable env set/clear (_putenv_s is MSVC-only; NSCC Linux needs setenv/unsetenv).
+void xtpmsSetEnv(const char* key, const char* val) {
+#if defined(_WIN32)
+	_putenv_s(key, val ? val : "");
+#else
+	if (val && val[0] != '\0')
+		setenv(key, val, 1);
+	else
+		unsetenv(key);
+#endif
+}
 
 void meshBBox(const xtpms::DefaultTriMesh& mesh, Vec3d& outMin, Vec3d& outMax) {
 	auto it = mesh.vertices_begin();
@@ -760,6 +777,1926 @@ TEST(PeriodicMesh, MergeSkewSplitUnitCell) {
 	EXPECT_EQ(countBoundaryEdges(loaded), 0) << "OBJ roundtrip + merge should stay closed";
 }
 
+TEST(SymmetryPatch, RebuildClosesPeriodicSeam) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	// Schwarz P has the mirror symmetry.  The gyroid does not: its nodes sit on the
+	// mirror planes, and forcing the symmetry pinches those vertices.  Both must come
+	// back closed, and a displacement must vanish on the mirror plane and the periodic faces.
+	for (int which = 0; which < 2; ++which) {
+		auto mesh = which == 0 ? makeClosedSchwarzP(hp, 16) : makeClosedGyroid(hp, 16);
+		ASSERT_EQ(countBoundaryEdges(mesh), 0);
+		ASSERT_TRUE(mesh.isOrthogonalLattice());
+
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		sym.rebuild(mesh);
+
+		EXPECT_EQ(countBoundaryEdges(mesh), 0)
+			<< "mirroring the octant must leave a closed periodic cell";
+		EXPECT_GT(sym.octantVertices(), 0);
+		EXPECT_GT(mesh.n_faces(), 0u);
+		EXPECT_TRUE(mesh.isOrthogonalLattice());
+
+		std::vector<Eigen::Vector3d> field(mesh.n_vertices(), Eigen::Vector3d(1.0, 0.0, 0.0));
+		sym.project(field);
+		int constrained = 0;
+		for (auto vh : mesh.vertices()) {
+			const double x = static_cast<double>(xtpms::toEig(mesh.point(vh))[0]);
+			const bool onPlane = std::abs(x - 0.5) < 1e-4 || x < 1e-4 || x > 1.0 - 1e-4;
+			if (!onPlane)
+				continue;
+			++constrained;
+			EXPECT_NEAR(field[static_cast<std::size_t>(vh.idx())][0], 0.0, 1e-9);
+		}
+		EXPECT_GT(constrained, 0);
+	}
+}
+
+namespace {
+
+double enclosedVolume(const xtpms::PeriodicTriMesh& mesh) {
+	double vol = 0.0;
+	for (auto fit = mesh.faces_begin(); fit != mesh.faces_end(); ++fit) {
+		Eigen::Vector3d p[3];
+		int k = 0;
+		for (auto vh : mesh.fv_range(*fit))
+			p[k++] = xtpms::toEig(mesh.point(vh));
+		const Eigen::Vector3d b = xtpms::toEig(mesh.wrapVector(xtpms::toOM(p[1] - p[0])));
+		const Eigen::Vector3d c = xtpms::toEig(mesh.wrapVector(xtpms::toOM(p[2] - p[0])));
+		vol += p[0].dot(b.cross(c)) / 6.0;
+	}
+	return vol;
+}
+
+int eulerChi(const xtpms::PeriodicTriMesh& mesh) {
+	return static_cast<int>(mesh.n_vertices()) - static_cast<int>(mesh.n_edges()) +
+		   static_cast<int>(mesh.n_faces());
+}
+
+xtpms::PeriodicTriMesh makeClosedAxisCylinders(const Vec3d& hp, double radius, int res) {
+	const double Lx = 2.0 * static_cast<double>(hp[0]);
+	const double Ly = 2.0 * static_cast<double>(hp[1]);
+	const double Lz = 2.0 * static_cast<double>(hp[2]);
+	const double r2 = radius * radius;
+	auto src = makeTPMSMC(
+		hp,
+		[=](double x, double y, double z) {
+			const double dx = x - 0.5 * Lx, dy = y - 0.5 * Ly, dz = z - 0.5 * Lz;
+			const double cx = dy * dy + dz * dz;
+			const double cy = dx * dx + dz * dz;
+			const double cz = dx * dx + dy * dy;
+			return std::min(cx, std::min(cy, cz)) - r2;
+		},
+		res);
+	return makeClosedTPMS(hp, src);
+}
+
+double meanAbsSchwarzP(const xtpms::PeriodicTriMesh& mesh) {
+	const double L = 2.0 * static_cast<double>(mesh.halfPeriod()[0]);
+	double acc = 0.0;
+	int n = 0;
+	for (auto vh : mesh.vertices()) {
+		const Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		const double f = std::cos(2.0 * M_PI * p[0] / L) + std::cos(2.0 * M_PI * p[1] / L) +
+						 std::cos(2.0 * M_PI * p[2] / L);
+		acc += std::abs(f);
+		++n;
+	}
+	return n > 0 ? acc / n : 0.0;
+}
+
+double meanAbsH(const xtpms::PeriodicTriMesh& mesh) {
+	auto geom = xtpms::computeVertexGeometry(mesh);
+	double acc = 0.0;
+	const int n = static_cast<int>(mesh.n_vertices());
+	for (int i = 0; i < n; ++i)
+		acc += std::abs(geom.vrings[static_cast<std::size_t>(i)].H);
+	return n > 0 ? acc / n : 0.0;
+}
+
+double medianAbsH(const xtpms::PeriodicTriMesh& mesh) {
+	auto geom = xtpms::computeVertexGeometry(mesh);
+	std::vector<double> h;
+	h.reserve(mesh.n_vertices());
+	for (std::size_t i = 0; i < mesh.n_vertices(); ++i)
+		h.push_back(std::abs(geom.vrings[i].H));
+	if (h.empty())
+		return 0.0;
+	const std::size_t mid = h.size() / 2;
+	std::nth_element(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(mid), h.end());
+	return h[mid];
+}
+
+double meshArea(const xtpms::PeriodicTriMesh& mesh) {
+	double area = 0.0;
+	for (auto fh : mesh.faces()) {
+		Eigen::Vector3d p[3];
+		int k = 0;
+		for (auto vh : mesh.fv_range(fh))
+			p[k++] = xtpms::toEig(mesh.point(vh));
+		area += 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).norm();
+	}
+	return area;
+}
+
+double meshApac(xtpms::PeriodicTriMesh mesh) {
+	if (mesh.n_faces() == 0 || countBoundaryEdges(mesh) > 0)
+		return std::numeric_limits<double>::quiet_NaN();
+	auto geom = xtpms::computeVertexGeometry(mesh);
+	Eigen::MatrixX3d u;
+	const Eigen::Matrix3d kA = xtpms::solveAsymptoticConductivity(mesh, geom, u);
+	if (kA.hasNaN() || kA.isZero(0.0))
+		return std::numeric_limits<double>::quiet_NaN();
+	return kA.trace() / 3.0;
+}
+
+// Symmetric Hausdorff on vertex samples vs opposite face soup (periodic wrap).
+double hausdorffVertToFaces(const xtpms::PeriodicTriMesh& a, const xtpms::PeriodicTriMesh& b) {
+	double maxD = 0.0;
+	std::vector<Eigen::Vector3d> tris;
+	tris.reserve(b.n_faces() * 3);
+	for (auto fh : b.faces()) {
+		for (auto vh : b.fv_range(fh))
+			tris.push_back(xtpms::toEig(b.point(vh)));
+	}
+	auto pointTriDist = [&](const Eigen::Vector3d& q, const Eigen::Vector3d& a0,
+							const Eigen::Vector3d& a1, const Eigen::Vector3d& a2) {
+		const Eigen::Vector3d w0 = xtpms::toEig(a.wrapVector(xtpms::toOM(a0 - q)));
+		const Eigen::Vector3d w1 = xtpms::toEig(a.wrapVector(xtpms::toOM(a1 - q)));
+		const Eigen::Vector3d w2 = xtpms::toEig(a.wrapVector(xtpms::toOM(a2 - q)));
+		const Eigen::Vector3d e0 = w1 - w0, e1 = w2 - w0, v0 = -w0;
+		const double d00 = e0.dot(e0), d01 = e0.dot(e1), d11 = e1.dot(e1);
+		const double d20 = v0.dot(e0), d21 = v0.dot(e1);
+		const double inv = 1.0 / (d00 * d11 - d01 * d01 + 1e-30);
+		double v = (d11 * d20 - d01 * d21) * inv;
+		double w = (d00 * d21 - d01 * d20) * inv;
+		double u = 1.0 - v - w;
+		if (u < 0 || v < 0 || w < 0) {
+			auto edge = [](const Eigen::Vector3d& p, const Eigen::Vector3d& r) {
+				const double t = std::clamp(p.dot(r) / (r.dot(r) + 1e-30), 0.0, 1.0);
+				return (p - t * r).norm();
+			};
+			return std::min({edge(w0, w1 - w0), edge(w1, w2 - w1), edge(w2, w0 - w2)});
+		}
+		return (u * w0 + v * w1 + w * w2).norm();
+	};
+	for (auto vh : a.vertices()) {
+		const Eigen::Vector3d q = xtpms::toEig(a.point(vh));
+		double best = 1e9;
+		for (std::size_t i = 0; i + 2 < tris.size(); i += 3)
+			best = std::min(best, pointTriDist(q, tris[i], tris[i + 1], tris[i + 2]));
+		maxD = std::max(maxD, best);
+	}
+	return maxD;
+}
+
+double hausdorffSym(const xtpms::PeriodicTriMesh& a, const xtpms::PeriodicTriMesh& b) {
+	return std::max(hausdorffVertToFaces(a, b), hausdorffVertToFaces(b, a));
+}
+
+} // namespace
+
+TEST(SymmetryPatch, RemeshRebuildStageProbe) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto mesh = makeClosedAxisCylinders(hp, 0.34, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), -4);
+
+	// Warm start: one 1/8 rebuild so geometry matches the AAC loop's symmetric cell.
+	{
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		sym.rebuild(mesh);
+	}
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), -4);
+
+	const xtpms::PeriodicTriMesh preRemesh = mesh;
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : mesh.edges()) {
+		auto he = mesh.halfedge_handle(eh, 0);
+		edgeSum += mesh.wrapVector(mesh.point(mesh.to_vertex_handle(he)) -
+								   mesh.point(mesh.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+
+	struct Row {
+		const char* name;
+		double apac, vol, area, meanH, haus;
+		int chi, bnd, nv, nf;
+	};
+	std::vector<Row> rows;
+
+	auto push = [&](const char* name, const xtpms::PeriodicTriMesh& m) {
+		Row r;
+		r.name = name;
+		r.apac = meshApac(m);
+		r.vol = enclosedVolume(m);
+		r.area = meshArea(m);
+		r.meanH = meanAbsH(m);
+		r.haus = hausdorffSym(m, preRemesh);
+		r.chi = eulerChi(m);
+		r.bnd = countBoundaryEdges(m);
+		r.nv = static_cast<int>(m.n_vertices());
+		r.nf = static_cast<int>(m.n_faces());
+		rows.push_back(r);
+		std::cout << std::setprecision(8) << "[stage] " << name << " apac=" << r.apac
+				  << " V=" << r.vol << " A=" << r.area << " chi=" << r.chi << " bnd=" << r.bnd
+				  << " mean|H|=" << r.meanH << " Haus=" << r.haus << " nv=" << r.nv
+				  << " nf=" << r.nf << "\n";
+	};
+
+	push("1_before_remesh", mesh);
+	std::cout << "[stage] before_remesh mirrorCross="
+			  << xtpms::countOrthoMirrorCrossEdges(mesh, 0, 1e-5) << "\n";
+
+	xtpms::RemeshOptions ro;
+	ro.outerIter = 1;
+	ro.innerIter = 5;
+	ro.adaptiveEps = 0.0;
+	ro.targetLength = avgEdge;
+	ro.minLength = avgEdge / 4.0;
+	ro.lockOrthoSymPlanes = true;
+	ro.orthoSymMode = 0;
+	ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro));
+	std::cout << "[stage] after_remesh mirrorCross="
+			  << xtpms::countOrthoMirrorCrossEdges(mesh, 0, 1e-5) << "\n";
+	const bool remeshOpened = countBoundaryEdges(mesh) > 0;
+	push("2_after_remesh_raw", mesh);
+
+	if (remeshOpened) {
+		mesh.mergePeriodBoundary();
+		push("2b_after_remesh_merge", mesh);
+	}
+
+	xtpms::PeriodicTriMesh afterRemesh = mesh;
+
+	// Surgery on a copy so we can also measure remesh→rebuild without surgery.
+	xtpms::PeriodicTriMesh withSurgery = mesh;
+	xtpms::SurgeryOptions so;
+	so.surgeryType = 2;
+	so.singularityTol = 25.0;
+	const bool didSurgery = withSurgery.surgery(so);
+	if (didSurgery) {
+		withSurgery.garbage_collection();
+		withSurgery.removeNonPeriodicIslands();
+		withSurgery.keepLargestComponent();
+		push("3_after_surgery", withSurgery);
+	} else {
+		std::cout << "[stage] 3_after_surgery skipped (surgery returned false)\n";
+	}
+
+	// 4–6 on remesh-only path (no surgery): domain cut + 8-fold rebuild.
+	{
+		xtpms::PeriodicTriMesh m = afterRemesh;
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(m, &st);
+		std::cout << std::setprecision(8) << "[stage] rebuild_stats domainA=" << st.domainArea
+				  << " orbitA=" << st.orbitAreaBeforeWeld << " weldedA=" << st.weldedArea
+				  << " finalA=" << st.finalArea << " domainF=" << st.domainFaces
+				  << " orbitF=" << st.orbitFaces << " weldedF=" << st.weldedFaces
+				  << " finalF=" << st.finalFaces << " rejected=" << st.rejected
+				  << " bnd=" << st.boundaryEdges << " chi=" << st.chi
+				  << " 8*domainA=" << (8.0 * st.domainArea) << "\n";
+		if (st.domainMesh.n_faces() > 0) {
+			const double dA = meshArea(st.domainMesh);
+			std::cout << "[stage] 4_domain_mesh A=" << dA << " nf=" << st.domainMesh.n_faces()
+					  << " bnd=" << countBoundaryEdges(st.domainMesh)
+					  << " (AAC N/A on open patch)\n";
+		}
+		push("5_after_8fold_rebuild", m);
+		{
+			double minAng = 180.0, maxAsp = 0.0;
+			int skinny15 = 0, n = 0;
+			for (auto fh : m.faces()) {
+				Eigen::Vector3d p[3];
+				int k = 0;
+				for (auto vh : m.fv_range(fh))
+					p[k++] = xtpms::toEig(m.point(vh));
+				const double e01 = (p[1] - p[0]).norm();
+				const double e12 = (p[2] - p[1]).norm();
+				const double e20 = (p[0] - p[2]).norm();
+				const double longest = std::max({e01, e12, e20});
+				const double shortest = std::min({e01, e12, e20});
+				if (longest < 1e-15)
+					continue;
+				maxAsp = std::max(maxAsp, longest / std::max(shortest, 1e-15));
+				auto ang = [&](int i) {
+					const Eigen::Vector3d u = p[(i + 1) % 3] - p[i];
+					const Eigen::Vector3d v = p[(i + 2) % 3] - p[i];
+					const double c =
+						std::clamp(u.dot(v) / (u.norm() * v.norm() + 1e-30), -1.0, 1.0);
+					return std::acos(c) * 180.0 / M_PI;
+				};
+				const double aMin = std::min({ang(0), ang(1), ang(2)});
+				minAng = std::min(minAng, aMin);
+				if (aMin < 15.0)
+					++skinny15;
+				++n;
+			}
+			std::cout << "[stage] 5_quality n=" << n << " minAngle=" << minAng
+					  << " skinny<15=" << skinny15 << " maxAspect=" << maxAsp
+					  << " median|H|=" << medianAbsH(m) << "\n";
+		}
+		// Second rebuild of the already-symmetric cell (no remesh) — does cut/orbit of a
+		// symmetry-rebuilt mesh restore a sane AAC?
+		{
+			xtpms::SymmetryPatch sym2;
+			sym2.mode = xtpms::OrthoSymmetryMode::Eighth;
+			sym2.rebuild(m);
+			push("5b_second_rebuild", m);
+		}
+		push("6_final_for_ADC", m);
+	}
+
+	// Same rebuild after surgery, if surgery ran.
+	if (didSurgery) {
+		xtpms::PeriodicTriMesh m = withSurgery;
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(m, &st);
+		std::cout << std::setprecision(8) << "[stage] surgery_rebuild_stats domainA=" << st.domainArea
+				  << " orbitA=" << st.orbitAreaBeforeWeld << " weldedA=" << st.weldedArea
+				  << " finalA=" << st.finalArea << " 8*domainA=" << (8.0 * st.domainArea)
+				  << " chi=" << st.chi << " bnd=" << st.boundaryEdges << "\n";
+		push("5s_after_surgery_rebuild", m);
+	}
+
+	ASSERT_FALSE(rows.empty());
+	const double a0 = rows[0].apac;
+	const double v0 = rows[0].vol;
+	const double A0 = rows[0].area;
+	std::cout << "[stage] baseline apac=" << a0 << " V=" << v0 << " A=" << A0 << "\n";
+	for (std::size_t i = 1; i < rows.size(); ++i) {
+		const auto& r = rows[i];
+		const bool apacJump =
+			std::isfinite(a0) && std::isfinite(r.apac) && std::abs(r.apac - a0) > 0.15;
+		const bool volJump = std::abs(std::abs(r.vol) - std::abs(v0)) > 0.05 * std::abs(v0);
+		const bool areaJump = std::abs(r.area - A0) > 0.15 * A0;
+		if (apacJump || volJump || areaJump) {
+			std::cout << "[stage] JUMP at " << r.name << " d_apac=" << (r.apac - a0)
+					  << " d_V=" << (r.vol - v0) << " d_A=" << (r.area - A0) << "\n";
+		}
+	}
+}
+
+TEST(SymmetryPatch, AxisCylindersFlowTowardSchwarzP) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const int res = 24;
+	auto reference = makeClosedSchwarzP(hp, res);
+	ASSERT_EQ(countBoundaryEdges(reference), 0);
+	const double pVol = enclosedVolume(reference);
+	const double pPhi = meanAbsSchwarzP(reference);
+	const double pH = meanAbsH(reference);
+	double pApac = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(reference);
+		Eigen::MatrixX3d u;
+		pApac = xtpms::solveAsymptoticConductivity(reference, geom, u).trace() / 3.0;
+	}
+	std::cout << "[cyl] reference P: chi=" << eulerChi(reference) << " V=" << pVol
+			  << " APAC=" << pApac << " mean|phi|=" << pPhi << " mean|H|=" << pH << "\n";
+
+	double bestR = 0.22, bestGap = 1e9;
+	for (double r = 0.16; r <= 0.34; r += 0.02) {
+		auto trial = makeClosedAxisCylinders(hp, r, 16);
+		if (countBoundaryEdges(trial) != 0 || eulerChi(trial) != -4)
+			continue;
+		const double gap = std::abs(std::abs(enclosedVolume(trial)) - std::abs(pVol));
+		std::cout << "[cyl] r=" << r << " V=" << enclosedVolume(trial) << " chi=" << eulerChi(trial)
+				  << "\n";
+		if (gap < bestGap) {
+			bestGap = gap;
+			bestR = r;
+		}
+	}
+
+	auto mesh = makeClosedAxisCylinders(hp, bestR, res);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), -4) << "three axis cylinders must have the P-surface topology";
+	const double v0 = enclosedVolume(mesh);
+	const double phi0 = meanAbsSchwarzP(mesh);
+	const double h0 = meanAbsH(mesh);
+	double apac0 = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(mesh);
+		Eigen::MatrixX3d u;
+		apac0 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+	}
+	std::cout << "[cyl] seed r=" << bestR << " V=" << v0 << " APAC=" << apac0
+			  << " mean|phi|=" << phi0 << " mean|H|=" << h0 << " nv=" << mesh.n_vertices()
+			  << "\n";
+
+	const std::filesystem::path dir =
+		std::filesystem::path(R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\cylinders_to_p)");
+	std::filesystem::create_directories(dir);
+	mesh.saveUnitCell((dir / "seed.obj").string(), /*split=*/true);
+	reference.saveUnitCell((dir / "reference_p.obj").string(), /*split=*/true);
+
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : mesh.edges()) {
+		auto he = mesh.halfedge_handle(eh, 0);
+		edgeSum += mesh.wrapVector(mesh.point(mesh.to_vertex_handle(he)) -
+								   mesh.point(mesh.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+	std::cout << "[cyl] remesh target edge " << avgEdge << "\n";
+
+	auto triQuality = [](const xtpms::PeriodicTriMesh& m, const char* tag) {
+		double minAng = 180.0, sumMin = 0.0, maxAspect = 0.0, sumAspect = 0.0;
+		int n = 0, skinny30 = 0, skinny15 = 0;
+		for (auto fh : m.faces()) {
+			Eigen::Vector3d p[3];
+			int k = 0;
+			for (auto vh : m.fv_range(fh))
+				p[k++] = xtpms::toEig(m.point(vh));
+			const double e01 = (p[1] - p[0]).norm();
+			const double e12 = (p[2] - p[1]).norm();
+			const double e20 = (p[0] - p[2]).norm();
+			const double longest = std::max({e01, e12, e20});
+			const double shortest = std::min({e01, e12, e20});
+			const double area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).norm();
+			if (longest < 1e-15 || area < 1e-18)
+				continue;
+			const double aspect = longest / std::max(shortest, 1e-15);
+			auto ang = [&](int i) {
+				const Eigen::Vector3d u = p[(i + 1) % 3] - p[i];
+				const Eigen::Vector3d v = p[(i + 2) % 3] - p[i];
+				const double c =
+					std::clamp(u.dot(v) / (u.norm() * v.norm() + 1e-30), -1.0, 1.0);
+				return std::acos(c) * 180.0 / M_PI;
+			};
+			const double aMin = std::min({ang(0), ang(1), ang(2)});
+			minAng = std::min(minAng, aMin);
+			sumMin += aMin;
+			maxAspect = std::max(maxAspect, aspect);
+			sumAspect += aspect;
+			++n;
+			if (aMin < 30.0)
+				++skinny30;
+			if (aMin < 15.0)
+				++skinny15;
+		}
+		std::cout << "[cyl] quality[" << tag << "]: n=" << n << " minAngle=" << minAng
+				  << " meanMinAngle=" << (n ? sumMin / n : 0.0) << " skinny<30=" << skinny30
+				  << " skinny<15=" << skinny15 << " maxAspect=" << maxAspect
+				  << " meanAspect=" << (n ? sumAspect / n : 0.0) << "\n";
+	};
+	triQuality(mesh, "seed");
+
+	// AAC is the conductivity objective (apac = trace(kA)/3).  Do not switch the step
+	// over to mean-curvature flow.
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+
+	xtpms::TailorADCOptions opts;
+	opts.objectiveType = "apac";
+	opts.symmetryOrtho = true;
+	opts.symmetryMode = xtpms::OrthoSymmetryMode::Eighth; // 1/8; Cubic48 tested separately
+	// Remesh on.  Surgery every step after remesh spikes non-physical apac (~1.06) and can
+	// hang in curvature loops on slivers; keep surgery available but start later / rarer.
+	opts.enableRemesh = true;
+	opts.remeshInterval = 5;
+	opts.enableSurgery = true;
+	opts.surgeryInterval = 10;
+	opts.surgeryStartIter = 10;
+	// 80 iters stops ~0.665 while still climbing (~6e-5/iter); allow reaching ~2/3.
+	opts.maxIter = 200;
+	opts.convergeTol = 1e-5;
+	opts.remeshOpts.outerIter = 1;
+	opts.remeshOpts.innerIter = 5;
+	opts.remeshOpts.adaptiveEps = 0.0;
+	opts.remeshOpts.targetLength = avgEdge;
+	opts.remeshOpts.minLength = avgEdge / 4.0;
+	opts.remeshOpts.failureDumpDir = dir.string();
+	opts.maxStep = 0.05;
+	opts.mcfWeight = 0.1;
+	opts.preconditionStrength = 1.0;
+	opts.outputDir = dir.string();
+	opts.saveInterval = 20;
+	opts.nfLimit = 200000;
+
+	xtpms::tailorADC(mesh, opts);
+
+	EXPECT_EQ(countBoundaryEdges(mesh), 0);
+	EXPECT_EQ(eulerChi(mesh), -4);
+	const double v1 = enclosedVolume(mesh);
+	const double phi1 = meanAbsSchwarzP(mesh);
+	const double h1 = meanAbsH(mesh);
+	double apac1 = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(mesh);
+		Eigen::MatrixX3d u;
+		apac1 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+	}
+	std::cout << "[cyl] after: V=" << v1 << " APAC=" << apac1 << " (seed " << apac0
+			  << ") mean|phi|=" << phi1
+			  << " (P " << pPhi << ") mean|H|=" << h1 << " (P " << pH
+			  << ") nv=" << mesh.n_vertices() << "\n";
+	mesh.saveUnitCell((dir / "result_remesh.obj").string(), /*split=*/true);
+	mesh.saveUnitCell((dir / "final.obj").string(), /*split=*/true);
+	triQuality(mesh, "remesh-on-final");
+	{
+		xtpms::PeriodicTriMesh noremesh;
+		const auto noremeshPath = dir / "result_noremesh.obj";
+		if (std::filesystem::exists(noremeshPath) &&
+			OpenMesh::IO::read_mesh(noremesh, noremeshPath.string())) {
+			noremesh.setHalfPeriod(hp);
+			triQuality(noremesh, "remesh-off-result");
+		}
+	}
+
+	// Characterization: remesh-on is unstable vs remesh-off; keep closed topology.
+	EXPECT_EQ(countBoundaryEdges(mesh), 0);
+	EXPECT_EQ(eulerChi(mesh), -4);
+	std::cout << "[cyl] remesh-on vs P: apac_err=" << std::abs(apac1 - pApac)
+			  << " phi_ratio=" << (phi0 > 0 ? phi1 / phi0 : 0.0) << "\n";
+}
+
+TEST(SymmetryPatch, Cubic48AxisCylindersFlowTowardSchwarzP) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const int res = 24;
+	auto reference = makeClosedSchwarzP(hp, res);
+	double pApac = 0.0, pPhi = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(reference);
+		Eigen::MatrixX3d u;
+		pApac = xtpms::solveAsymptoticConductivity(reference, geom, u).trace() / 3.0;
+		pPhi = meanAbsSchwarzP(reference);
+	}
+	auto mesh = makeClosedAxisCylinders(hp, 0.34, res);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), -4);
+	const double phi0 = meanAbsSchwarzP(mesh);
+	double apac0 = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(mesh);
+		Eigen::MatrixX3d u;
+		apac0 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+	}
+	std::cout << "[cubic] seed APAC=" << apac0 << " mean|phi|=" << phi0 << " (P APAC=" << pApac
+			  << ")\n";
+
+	const std::filesystem::path dir = std::filesystem::path(
+		R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\cylinders_to_p_cubic)");
+	std::filesystem::create_directories(dir);
+	mesh.saveUnitCell((dir / "seed.obj").string(), /*split=*/true);
+
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : mesh.edges()) {
+		auto he = mesh.halfedge_handle(eh, 0);
+		edgeSum += mesh.wrapVector(mesh.point(mesh.to_vertex_handle(he)) -
+								   mesh.point(mesh.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+
+	xtpms::TailorADCOptions opts;
+	opts.objectiveType = "apac";
+	opts.symmetryOrtho = true;
+	opts.symmetryMode = xtpms::OrthoSymmetryMode::Cubic48;
+	opts.enableRemesh = true;
+	opts.remeshInterval = 5;
+	opts.enableSurgery = true;
+	opts.surgeryInterval = 10;
+	opts.surgeryStartIter = 10;
+	opts.maxIter = 200;
+	opts.convergeTol = 1e-5;
+	opts.remeshOpts.outerIter = 1;
+	opts.remeshOpts.innerIter = 5;
+	opts.remeshOpts.adaptiveEps = 0.0;
+	opts.remeshOpts.targetLength = avgEdge;
+	opts.remeshOpts.minLength = avgEdge / 4.0;
+	opts.remeshOpts.failureDumpDir = dir.string();
+	opts.maxStep = 0.05;
+	opts.mcfWeight = 0.1;
+	opts.preconditionStrength = 1.0;
+	opts.outputDir = dir.string();
+	opts.saveInterval = 20;
+	opts.nfLimit = 200000;
+
+	xtpms::tailorADC(mesh, opts);
+
+	EXPECT_EQ(countBoundaryEdges(mesh), 0);
+	EXPECT_EQ(eulerChi(mesh), -4);
+	double apac1 = 0.0;
+	const double phi1 = meanAbsSchwarzP(mesh);
+	{
+		auto geom = xtpms::computeVertexGeometry(mesh);
+		Eigen::MatrixX3d u;
+		apac1 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+	}
+	std::cout << "[cubic] after: APAC=" << apac1 << " (seed " << apac0 << ") mean|phi|=" << phi1
+			  << " (P " << pPhi << ") nv=" << mesh.n_vertices() << "\n";
+	mesh.saveUnitCell((dir / "result_cubic.obj").string(), /*split=*/true);
+	mesh.saveUnitCell((dir / "final.obj").string(), /*split=*/true);
+
+	// Compare with 1/8 remesh-on result if present (unsplit OBJ; split files break periodize).
+	const auto eighthPath = std::filesystem::path(
+		R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\cylinders_to_p\final.obj)");
+	if (std::filesystem::exists(eighthPath)) {
+		xtpms::PeriodicTriMesh eighth;
+		if (OpenMesh::IO::read_mesh(eighth, eighthPath.string())) {
+			eighth.setHalfPeriod(hp);
+			if (countBoundaryEdges(eighth) == 0 && eulerChi(eighth) == -4) {
+				auto geom = xtpms::computeVertexGeometry(eighth);
+				Eigen::MatrixX3d u;
+				const double apac8 =
+					xtpms::solveAsymptoticConductivity(eighth, geom, u).trace() / 3.0;
+				std::cout << "[cubic] vs eighth remesh-on APAC=" << apac8
+						  << " delta=" << (apac1 - apac8) << "\n";
+			} else {
+				std::cout << "[cubic] eighth final.obj not closed; skip APAC compare\n";
+			}
+		}
+	}
+	std::cout << "[cubic] Oh/48 final APAC=" << apac1 << " (P " << pApac << ")\n";
+}
+
+// Why does symmetry stall AAC at ~0.665 while no-sym reaches ~0.6666?
+TEST(SymmetryPatch, SymmetryAacGapDiagnosis) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const int res = 24;
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_NO_SYM_PLANE_LOCK", "");
+
+	auto seed0 = makeClosedAxisCylinders(hp, 0.34, res);
+	ASSERT_EQ(countBoundaryEdges(seed0), 0);
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : seed0.edges()) {
+		auto he = seed0.halfedge_handle(eh, 0);
+		edgeSum += seed0.wrapVector(seed0.point(seed0.to_vertex_handle(he)) -
+									 seed0.point(seed0.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+	std::cout << std::setprecision(10) << "[gap] seed avgEdge=" << avgEdge
+			  << " nv=" << seed0.n_vertices() << " nf=" << seed0.n_faces()
+			  << " AAC=trace(kA)/3  convergeTol=1e-3 histSize=50 maxIter=80"
+			  << " remeshInterval=5 surgeryInterval=10 surgeryStart=10"
+			  << " maxStep=0.05 mcfWeight=0.1  (no volume Lagrange; MCF_ONLY off)\n";
+
+	auto meshApacKA = [&](xtpms::PeriodicTriMesh& m, Eigen::Matrix3d* kOut = nullptr) {
+		auto geom = xtpms::computeVertexGeometry(m);
+		Eigen::MatrixX3d u;
+		const Eigen::Matrix3d kA = xtpms::solveAsymptoticConductivity(m, geom, u);
+		if (kOut)
+			*kOut = kA;
+		return kA.trace() / 3.0;
+	};
+
+	auto makeOpts = [&](bool sym, xtpms::OrthoSymmetryMode mode, const std::string& dir,
+						bool remesh, int maxIter, double convergeTol) {
+		xtpms::TailorADCOptions opts;
+		opts.objectiveType = "apac";
+		opts.symmetryOrtho = sym;
+		opts.symmetryMode = mode;
+		opts.enableRemesh = remesh;
+		opts.remeshInterval = 5;
+		opts.enableSurgery = true;
+		opts.surgeryInterval = 10;
+		opts.surgeryStartIter = 10;
+		opts.maxIter = maxIter;
+		opts.convergeTol = convergeTol;
+		opts.stepTol = 1e-3;
+		opts.maxStep = 0.05;
+		opts.mcfWeight = 0.1;
+		opts.preconditionStrength = 1.0;
+		opts.nfLimit = 200000;
+		opts.remeshOpts.outerIter = 1;
+		opts.remeshOpts.innerIter = 5;
+		opts.remeshOpts.adaptiveEps = 0.0;
+		opts.remeshOpts.targetLength = avgEdge;
+		opts.remeshOpts.minLength = avgEdge / 4.0;
+		opts.outputDir = dir;
+		opts.saveInterval = 40;
+		opts.remeshOpts.failureDumpDir = dir;
+		return opts;
+	};
+
+	auto runOne = [&](const char* tag, bool sym, xtpms::OrthoSymmetryMode mode, bool remesh,
+					  int maxIter = 80, double convergeTol = 1e-3) {
+		auto mesh = makeClosedAxisCylinders(hp, 0.34, res);
+		const std::filesystem::path dir = std::filesystem::path(
+			R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\aac_gap)") /
+			tag;
+		std::filesystem::create_directories(dir);
+		auto opts = makeOpts(sym, mode, dir.string(), remesh, maxIter, convergeTol);
+		std::cout << "[gap] RUN " << tag << " sym=" << sym << " remesh=" << remesh
+				  << " maxIter=" << maxIter << " convergeTol=" << convergeTol
+				  << " targetLen=" << avgEdge << "\n";
+		const auto t0 = std::chrono::steady_clock::now();
+		xtpms::tailorADC(mesh, opts);
+		const double sec =
+			std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		Eigen::Matrix3d kA;
+		const double apac = meshApacKA(mesh, &kA);
+		std::cout << std::setprecision(10) << "[gap] " << tag << " APAC=" << apac
+				  << " kdiag=(" << kA(0, 0) << "," << kA(1, 1) << "," << kA(2, 2) << ")"
+				  << " nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces()
+				  << " chi=" << eulerChi(mesh) << " bnd=" << countBoundaryEdges(mesh)
+				  << " remesh=" << remesh << " sym=" << sym << " runtime_s=" << sec << "\n";
+		mesh.saveUnitCell((dir / "final.obj").string(), /*split=*/false);
+		return mesh;
+	};
+
+	// Historical artifact first (the claimed ~0.6666 no-sym noremesh result).
+	xtpms::PeriodicTriMesh histMesh;
+	bool haveHist = false;
+	{
+		const auto hist = std::filesystem::path(
+			R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\cylinders_to_p\result_noremesh.obj)");
+		if (std::filesystem::exists(hist) && OpenMesh::IO::read_mesh(histMesh, hist.string())) {
+			histMesh.setHalfPeriod(hp);
+			Eigen::Matrix3d kA;
+			const double apac = meshApacKA(histMesh, &kA);
+			std::cout << std::setprecision(10) << "[gap] historical result_noremesh APAC=" << apac
+					  << " kdiag=(" << kA(0, 0) << "," << kA(1, 1) << "," << kA(2, 2) << ")"
+					  << " nv=" << histMesh.n_vertices() << " nf=" << histMesh.n_faces()
+					  << " chi=" << eulerChi(histMesh) << " bnd=" << countBoundaryEdges(histMesh)
+					  << "\n";
+			haveHist = true;
+		}
+	}
+
+	// (1) matched runs: same seed/edge/remesh/surgery/steps/AAC def
+	auto noneRemesh = runOne("none_remesh", false, xtpms::OrthoSymmetryMode::Eighth, true);
+	auto noneNoRemesh = runOne("none_noremesh", false, xtpms::OrthoSymmetryMode::Eighth, false);
+	auto eighth = runOne("eighth_remesh", true, xtpms::OrthoSymmetryMode::Eighth, true);
+	auto cubic = runOne("cubic_remesh", true, xtpms::OrthoSymmetryMode::Cubic48, true);
+	// Longer / tighter stop: maxIter=80 was the "0.665 stall", not plane-lock/project.
+	auto eighthLong =
+		runOne("eighth_remesh_long", true, xtpms::OrthoSymmetryMode::Eighth, true, 200, 1e-5);
+	auto cubicLong =
+		runOne("cubic_remesh_long", true, xtpms::OrthoSymmetryMode::Cubic48, true, 200, 1e-5);
+	auto noneLong =
+		runOne("none_remesh_long", false, xtpms::OrthoSymmetryMode::Eighth, true, 200, 1e-5);
+
+	// (2) symmetry error of no-sym finals + AAC after symmetrizing
+	auto symErr = [&](const xtpms::PeriodicTriMesh& m, const char* tag) {
+		xtpms::PeriodicTriMesh copy = m;
+		Eigen::Matrix3d k0, k1;
+		const double a0 = meshApacKA(copy, &k0);
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		sym.rebuild(copy);
+		const double a1 = meshApacKA(copy, &k1);
+		const double haus = hausdorffSym(m, copy);
+		std::cout << std::setprecision(10) << "[gap] symmetrize " << tag << " APAC " << a0
+				  << " -> " << a1 << " d=" << (a1 - a0) << " Haus(before,after)=" << haus
+				  << " nv " << m.n_vertices() << "->" << copy.n_vertices()
+				  << " kdiag0=(" << k0(0, 0) << "," << k0(1, 1) << "," << k0(2, 2) << ")"
+				  << " kdiag1=(" << k1(0, 0) << "," << k1(1, 1) << "," << k1(2, 2) << ")\n";
+	};
+	symErr(noneRemesh, "none_remesh");
+	symErr(noneNoRemesh, "none_noremesh");
+	if (haveHist)
+		symErr(histMesh, "historical_noremesh");
+	symErr(eighth, "eighth_remesh_control");
+
+	// (3)+(4) projected sensitivity / plane-lock / orbit weights on warm 1/8 + Oh meshes
+	auto projectProbe = [&](xtpms::OrthoSymmetryMode mode, const char* tag) {
+		xtpms::PeriodicTriMesh m = makeClosedAxisCylinders(hp, 0.34, res);
+		xtpms::SymmetryPatch sym;
+		sym.mode = mode;
+		sym.rebuild(m);
+		auto geom = xtpms::computeVertexGeometry(m);
+		Eigen::MatrixX3d ulist;
+		Eigen::Matrix3d kA = xtpms::solveAsymptoticConductivity(m, geom, ulist);
+		auto sens = xtpms::computeSensitivity(m, geom, ulist);
+		const int nv = static_cast<int>(m.n_vertices());
+		double As = geom.vertexAreas.sum();
+		for (int i = 0; i < nv; ++i) {
+			double ai = geom.vertexAreas[i];
+			if (ai > 1e-15) {
+				sens.vSens.row(i) /= ai;
+				sens.aSens[i] /= ai;
+			}
+		}
+		auto kAv = xtpms::toVoigt(kA);
+		kAv.tail<3>() /= 2.0;
+		Eigen::VectorXd dfdvn =
+			(sens.vSens / As - sens.aSens * kAv.transpose() / As) *
+			Eigen::Vector3d(-1.0 / 3.0, -1.0 / 3.0, -1.0 / 3.0);
+		// Match tailorADC step construction (ADC normal + MCF), then project.
+		std::vector<Eigen::Vector3d> raw(static_cast<std::size_t>(nv)), proj = raw;
+		for (int i = 0; i < nv; ++i) {
+			Eigen::Vector3d s = dfdvn[i] * geom.vertexNormals[static_cast<std::size_t>(i)];
+			Eigen::Vector3d mcf = 0.1 * geom.vrings[static_cast<std::size_t>(i)].Lx;
+			const double mcfNorm = mcf.norm();
+			if (mcfNorm > 1.0)
+				mcf *= 1.0 / mcfNorm;
+			s += mcf;
+			raw[static_cast<std::size_t>(i)] = s;
+			proj[static_cast<std::size_t>(i)] = s;
+		}
+		sym.project(proj);
+
+		const Eigen::Vector3d c = xtpms::toEig(hp);
+		const Eigen::Vector3d period = 2.0 * c;
+		double maxProjNrmM = 0, maxRawNrmM = 0, maxProjNrmP = 0, maxRawNrmP = 0;
+		double maxDiff = 0, maxDiffInterior = 0;
+		int nMirror = 0, nPeriod = 0, nInterior = 0, nCorner = 0;
+		double sumDiffM = 0, sumDiffI = 0;
+		for (auto vh : m.vertices()) {
+			const int i = vh.idx();
+			const Eigen::Vector3d p = xtpms::toEig(m.point(vh));
+			const Eigen::Vector3d r = raw[static_cast<std::size_t>(i)];
+			const Eigen::Vector3d q = proj[static_cast<std::size_t>(i)];
+			const double diff = (r - q).norm();
+			maxDiff = std::max(maxDiff, diff);
+			int nM = 0, nP = 0;
+			for (int a = 0; a < 3; ++a) {
+				if (std::abs(p[a] - c[a]) <= 1e-5) {
+					++nM;
+					maxRawNrmM = std::max(maxRawNrmM, std::abs(r[a]));
+					maxProjNrmM = std::max(maxProjNrmM, std::abs(q[a]));
+				}
+				if (std::abs(p[a]) <= 1e-5 || std::abs(p[a] - period[a]) <= 1e-5) {
+					++nP;
+					maxRawNrmP = std::max(maxRawNrmP, std::abs(r[a]));
+					maxProjNrmP = std::max(maxProjNrmP, std::abs(q[a]));
+				}
+			}
+			if (nM > 0) {
+				++nMirror;
+				if (nM >= 2)
+					++nCorner;
+				sumDiffM += diff;
+			} else if (nP > 0) {
+				++nPeriod;
+			} else {
+				++nInterior;
+				sumDiffI += diff;
+				maxDiffInterior = std::max(maxDiffInterior, diff);
+			}
+		}
+		// Orbit hit counts via re-project bookkeeping: count verts per patch.
+		std::map<int, int> hitHist;
+		{
+			// Infer patch ids by clustering projected equality among orbit — use rebuild maps
+			// through a second project on unit basis to estimate hits from public API only:
+			// compare |raw-proj| residual scale. Direct: recount from mesh by domain octant.
+			xtpms::SymmetryPatch sym2 = sym;
+			(void)sym2;
+			std::map<int, int> counts;
+			// patch index is not public per-vertex; approximate orbit size via identical
+			// projected vectors among mirrors of each seed — skip, print octantVertices.
+			hitHist[sym.octantVertices()] = 1;
+		}
+		std::cout << std::setprecision(10) << "[gap] project[" << tag << "]: nv=" << nv
+				  << " nPatch=" << sym.octantVertices() << " nMirror=" << nMirror
+				  << " nPeriod=" << nPeriod << " nInterior=" << nInterior
+				  << " nMirrorEdgeOrCorner=" << nCorner << " max|raw_n|mirror=" << maxRawNrmM
+				  << " max|proj_n|mirror=" << maxProjNrmM << " max|raw_n|period=" << maxRawNrmP
+				  << " max|proj_n|period=" << maxProjNrmP << " max|raw-proj|=" << maxDiff
+				  << " max|raw-proj|interior=" << maxDiffInterior
+				  << " mean|raw-proj|mirror=" << (nMirror ? sumDiffM / nMirror : 0.0)
+				  << " mean|raw-proj|interior=" << (nInterior ? sumDiffI / nInterior : 0.0)
+				  << " APAC=" << (kA.trace() / 3.0) << "\n";
+
+		if (mode == xtpms::OrthoSymmetryMode::Cubic48) {
+			double maxDiag = 0, maxRawDiag = 0;
+			int nDiag = 0;
+			for (auto vh : m.vertices()) {
+				const Eigen::Vector3d p = xtpms::toEig(m.point(vh)) - c;
+				const Eigen::Vector3d r = raw[static_cast<std::size_t>(vh.idx())];
+				const Eigen::Vector3d q = proj[static_cast<std::size_t>(vh.idx())];
+				if (std::abs(p[0] - p[1]) <= 1e-5) {
+					++nDiag;
+					maxDiag = std::max(maxDiag, std::abs(q[0] - q[1]));
+					maxRawDiag = std::max(maxRawDiag, std::abs(r[0] - r[1]));
+				}
+				if (std::abs(p[1] - p[2]) <= 1e-5) {
+					++nDiag;
+					maxDiag = std::max(maxDiag, std::abs(q[1] - q[2]));
+					maxRawDiag = std::max(maxRawDiag, std::abs(r[1] - r[2]));
+				}
+				if (std::abs(p[0] - p[2]) <= 1e-5) {
+					++nDiag;
+					maxDiag = std::max(maxDiag, std::abs(q[0] - q[2]));
+					maxRawDiag = std::max(maxRawDiag, std::abs(r[0] - r[2]));
+				}
+			}
+			std::cout << std::setprecision(10) << "[gap] Oh diag[" << tag
+					  << "]: nDiagHits=" << nDiag << " max|raw_i-raw_j|=" << maxRawDiag
+					  << " max|proj_i-proj_j|=" << maxDiag << "\n";
+		}
+	};
+	projectProbe(xtpms::OrthoSymmetryMode::Eighth, "eighth_seed");
+	projectProbe(xtpms::OrthoSymmetryMode::Cubic48, "cubic_seed");
+	// Also probe near the optimized eighth mesh
+	{
+		xtpms::PeriodicTriMesh m = eighth;
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		sym.rebuild(m);
+		auto geom = xtpms::computeVertexGeometry(m);
+		Eigen::MatrixX3d ulist;
+		Eigen::Matrix3d kA2 = xtpms::solveAsymptoticConductivity(m, geom, ulist);
+		auto sens = xtpms::computeSensitivity(m, geom, ulist);
+		const int nv = static_cast<int>(m.n_vertices());
+		double As = geom.vertexAreas.sum();
+		for (int i = 0; i < nv; ++i) {
+			double ai = geom.vertexAreas[i];
+			if (ai > 1e-15) {
+				sens.vSens.row(i) /= ai;
+				sens.aSens[i] /= ai;
+			}
+		}
+		auto kAv = xtpms::toVoigt(kA2);
+		kAv.tail<3>() /= 2.0;
+		Eigen::VectorXd dfdvn =
+			(sens.vSens / As - sens.aSens * kAv.transpose() / As) *
+			Eigen::Vector3d(-1.0 / 3.0, -1.0 / 3.0, -1.0 / 3.0);
+		std::vector<Eigen::Vector3d> raw(static_cast<std::size_t>(nv)), proj = raw;
+		for (int i = 0; i < nv; ++i) {
+			raw[static_cast<std::size_t>(i)] =
+				dfdvn[i] * geom.vertexNormals[static_cast<std::size_t>(i)];
+			proj[static_cast<std::size_t>(i)] = raw[static_cast<std::size_t>(i)];
+		}
+		sym.project(proj);
+		const Eigen::Vector3d c = xtpms::toEig(hp);
+		double maxRawN = 0, maxProjN = 0, maxDiffI = 0;
+		for (auto vh : m.vertices()) {
+			const Eigen::Vector3d p = xtpms::toEig(m.point(vh));
+			const Eigen::Vector3d r = raw[static_cast<std::size_t>(vh.idx())];
+			const Eigen::Vector3d q = proj[static_cast<std::size_t>(vh.idx())];
+			bool onM = false;
+			for (int a = 0; a < 3; ++a) {
+				if (std::abs(p[a] - c[a]) <= 1e-5) {
+					onM = true;
+					maxRawN = std::max(maxRawN, std::abs(r[a]));
+					maxProjN = std::max(maxProjN, std::abs(q[a]));
+				}
+			}
+			if (!onM)
+				maxDiffI = std::max(maxDiffI, (r - q).norm());
+		}
+		std::cout << std::setprecision(10)
+				  << "[gap] project[eighth_final]: max|raw_n|mirror=" << maxRawN
+				  << " max|proj_n|mirror=" << maxProjN << " max|raw-proj|interior=" << maxDiffI
+				  << "\n";
+	}
+
+	std::cout << std::setprecision(10) << "[gap] summary none_remesh=" << meshApacKA(noneRemesh)
+			  << " none_noremesh=" << meshApacKA(noneNoRemesh)
+			  << " eighth=" << meshApacKA(eighth) << " cubic=" << meshApacKA(cubic)
+			  << " eighth_long=" << meshApacKA(eighthLong)
+			  << " cubic_long=" << meshApacKA(cubicLong)
+			  << " none_long=" << meshApacKA(noneLong) << "\n";
+}
+
+// Diagnose a dumped fine-remesh rebuild failure (load OBJ, measure, rebuild).
+TEST(SymmetryPatch, DiagnoseFineRemeshRollback) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const Eigen::Vector3d c = xtpms::toEig(hp);
+	const Eigen::Vector3d period = 2.0 * c;
+	struct Case {
+		const char* path;
+		xtpms::OrthoSymmetryMode mode;
+		const char* tag;
+	};
+	const Case cases[] = {
+		{R"(artifacts\symmetry\edge_sweep\1\8_s0.25\rollback_iter13_prerebuild.obj)",
+		 xtpms::OrthoSymmetryMode::Eighth, "1/8_iter13"},
+		{R"(artifacts\symmetry\edge_sweep\Oh\48_s0.25\rollback_iter10_prerebuild.obj)",
+		 xtpms::OrthoSymmetryMode::Cubic48, "Oh_iter10"},
+	};
+
+	auto planeStats = [&](const xtpms::PeriodicTriMesh& m, const char* tag, double eps) {
+		int nMir = 0, nPer = 0, nBoth = 0, nDiag = 0;
+		double maxOffM = 0, maxOffP = 0, maxOffD = 0;
+		for (auto vh : m.vertices()) {
+			const Eigen::Vector3d p = xtpms::toEig(m.point(vh));
+			bool mir = false, per = false;
+			for (int a = 0; a < 3; ++a) {
+				const double dm = std::abs(p[a] - c[a]);
+				if (dm <= eps)
+					mir = true;
+				else
+					maxOffM = std::max(maxOffM, (dm < 10 * eps) ? dm : 0.0);
+				const double dp = std::min(std::abs(p[a]), std::abs(p[a] - period[a]));
+				if (dp <= eps)
+					per = true;
+				else if (dp < 10 * eps)
+					maxOffP = std::max(maxOffP, dp);
+			}
+			const double dxy = std::abs(p[0] - p[1]), dyz = std::abs(p[1] - p[2]);
+			if (dxy <= eps || dyz <= eps)
+				++nDiag;
+			else {
+				if (dxy < 10 * eps)
+					maxOffD = std::max(maxOffD, dxy);
+				if (dyz < 10 * eps)
+					maxOffD = std::max(maxOffD, dyz);
+			}
+			if (mir)
+				++nMir;
+			if (per)
+				++nPer;
+			if (mir && per)
+				++nBoth;
+		}
+		double maxEuc = 0, maxWrap = 0;
+		int longEuc = 0;
+		for (auto eh : m.edges()) {
+			auto he = m.halfedge_handle(eh, 0);
+			const Eigen::Vector3d a = xtpms::toEig(m.point(m.from_vertex_handle(he)));
+			const Eigen::Vector3d b = xtpms::toEig(m.point(m.to_vertex_handle(he)));
+			const double euc = (b - a).norm();
+			const double wr =
+				xtpms::toEig(m.wrapVector(m.point(m.to_vertex_handle(he)) -
+										  m.point(m.from_vertex_handle(he))))
+					.norm();
+			maxEuc = std::max(maxEuc, euc);
+			maxWrap = std::max(maxWrap, wr);
+			if (euc > 0.5)
+				++longEuc;
+		}
+		std::cout << std::setprecision(8) << "[diag] planeStats[" << tag << "] eps=" << eps
+				  << " nMir=" << nMir << " nPer=" << nPer << " nBoth=" << nBoth
+				  << " nDiag=" << nDiag << " maxNearOffM=" << maxOffM
+				  << " maxNearOffP=" << maxOffP << " maxNearOffD=" << maxOffD
+				  << " maxEucEdge=" << maxEuc << " maxWrapEdge=" << maxWrap
+				  << " nEuc>0.5=" << longEuc << "\n";
+	};
+
+	for (const auto& ccase : cases) {
+		if (!std::filesystem::exists(ccase.path)) {
+			std::cout << "[diag] missing " << ccase.path << "\n";
+			continue;
+		}
+		xtpms::PeriodicTriMesh m;
+		ASSERT_TRUE(OpenMesh::IO::read_mesh(m, ccase.path));
+		m.setHalfPeriod(hp);
+		const int modeInt = (ccase.mode == xtpms::OrthoSymmetryMode::Cubic48) ? 1 : 0;
+		const double A0 = meshArea(m), V0 = enclosedVolume(m);
+		const int chi0 = eulerChi(m), bnd0 = countBoundaryEdges(m);
+		const int cross0 = xtpms::countOrthoMirrorCrossEdges(m, modeInt, 1e-5);
+		const int crossLoose = xtpms::countOrthoMirrorCrossEdges(m, modeInt, 1e-4);
+		double apac0 = std::numeric_limits<double>::quiet_NaN();
+		if (bnd0 == 0) {
+			auto geom = xtpms::computeVertexGeometry(m);
+			Eigen::MatrixX3d u;
+			apac0 = xtpms::solveAsymptoticConductivity(m, geom, u).trace() / 3.0;
+		}
+		std::cout << std::setprecision(8) << "[diag] " << ccase.tag
+				  << " BEFORE rebuild apac=" << apac0 << " V=" << V0 << " A=" << A0
+				  << " chi=" << chi0 << " bnd=" << bnd0 << " mirrorCross=" << cross0
+				  << " cross@1e-4=" << crossLoose << " nv=" << m.n_vertices()
+				  << " nf=" << m.n_faces() << "\n";
+		planeStats(m, (std::string(ccase.tag) + "_before").c_str(), 1e-5);
+
+		// Stage probe on this mesh: remesh already done; optional surgery; rebuild.
+		{
+			xtpms::PeriodicTriMesh ms = m;
+			xtpms::SurgeryOptions so;
+			so.surgeryType = 2;
+			so.singularityTol = 25.0;
+			const bool did = ms.surgery(so);
+			std::cout << "[diag] " << ccase.tag << " surgery=" << did
+					  << " bnd=" << countBoundaryEdges(ms) << " chi=" << eulerChi(ms)
+					  << " nv=" << ms.n_vertices() << "\n";
+			if (did) {
+				ms.garbage_collection();
+				xtpms::SymmetryPatch symS;
+				symS.mode = ccase.mode;
+				xtpms::SymRebuildStats stS;
+				symS.rebuild(ms, &stS);
+				std::cout << "[diag] " << ccase.tag << " AFTER surgery+rebuild bnd="
+						  << countBoundaryEdges(ms) << " chi=" << eulerChi(ms)
+						  << " rejected=" << stS.rejected << "\n";
+			}
+		}
+
+		xtpms::SymmetryPatch sym;
+		sym.mode = ccase.mode;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(m, &st);
+		const int cross1 = xtpms::countOrthoMirrorCrossEdges(m, modeInt, 1e-5);
+		double apac1 = std::numeric_limits<double>::quiet_NaN();
+		if (countBoundaryEdges(m) == 0) {
+			auto geom = xtpms::computeVertexGeometry(m);
+			Eigen::MatrixX3d u;
+			apac1 = xtpms::solveAsymptoticConductivity(m, geom, u).trace() / 3.0;
+		}
+		std::cout << std::setprecision(8) << "[diag] " << ccase.tag
+				  << " AFTER rebuild apac=" << apac1 << " V=" << enclosedVolume(m)
+				  << " A=" << meshArea(m) << " chi=" << eulerChi(m)
+				  << " bnd=" << countBoundaryEdges(m) << " mirrorCross=" << cross1
+				  << " domainA=" << st.domainArea << " orbitA=" << st.orbitAreaBeforeWeld
+				  << " finalA=" << st.finalArea << " rejected=" << st.rejected
+				  << " nv=" << m.n_vertices() << " nf=" << m.n_faces() << "\n";
+		planeStats(m, (std::string(ccase.tag) + "_after").c_str(), 1e-5);
+
+		// Boundary edge classification after failed rebuild
+		if (countBoundaryEdges(m) > 0) {
+			int bMir = 0, bPer = 0, bDiag = 0, bOther = 0;
+			double maxBlen = 0;
+			for (auto eh : m.edges()) {
+				if (!m.is_boundary(eh))
+					continue;
+				auto he = m.halfedge_handle(eh, 0);
+				const Eigen::Vector3d a = xtpms::toEig(m.point(m.from_vertex_handle(he)));
+				const Eigen::Vector3d b = xtpms::toEig(m.point(m.to_vertex_handle(he)));
+				const double len = (b - a).norm();
+				maxBlen = std::max(maxBlen, len);
+				bool mir = false, per = false, diag = false;
+				for (int ax = 0; ax < 3; ++ax) {
+					if (std::abs(a[ax] - c[ax]) <= 1e-4 && std::abs(b[ax] - c[ax]) <= 1e-4)
+						mir = true;
+					if ((std::abs(a[ax]) <= 1e-4 || std::abs(a[ax] - period[ax]) <= 1e-4) &&
+						(std::abs(b[ax]) <= 1e-4 || std::abs(b[ax] - period[ax]) <= 1e-4))
+						per = true;
+				}
+				if (std::abs(a[0] - a[1]) <= 1e-4 && std::abs(b[0] - b[1]) <= 1e-4)
+					diag = true;
+				if (std::abs(a[1] - a[2]) <= 1e-4 && std::abs(b[1] - b[2]) <= 1e-4)
+					diag = true;
+				if (mir)
+					++bMir;
+				else if (per)
+					++bPer;
+				else if (diag)
+					++bDiag;
+				else
+					++bOther;
+			}
+			std::cout << "[diag] " << ccase.tag << " boundaryEdges mir=" << bMir
+					  << " per=" << bPer << " diag=" << bDiag << " other=" << bOther
+					  << " maxBlen=" << maxBlen << "\n";
+		}
+	}
+
+	// Fresh fine remesh → rebuild stage probe (isolates remesh vs accumulated opt state).
+	{
+		std::cout << "[diag] === fresh fine remesh stage probe ===\n";
+		auto mesh = makeClosedAxisCylinders(hp, 0.34, 24);
+		xtpms::SymmetryPatch warm;
+		warm.mode = xtpms::OrthoSymmetryMode::Eighth;
+		warm.rebuild(mesh);
+		const double avgEdge = 0.04213917589;
+		const double tgt = avgEdge * 0.25;
+		std::cout << "[diag] stage1 warm nv=" << mesh.n_vertices()
+				  << " apac=" << meshApac(mesh) << " cross="
+				  << xtpms::countOrthoMirrorCrossEdges(mesh, 0, 1e-5) << "\n";
+		xtpms::RemeshOptions ro;
+		ro.outerIter = 1;
+		ro.innerIter = 5;
+		ro.adaptiveEps = 0.0;
+		ro.targetLength = tgt;
+		ro.minLength = tgt / 4.0;
+		ro.lockOrthoSymPlanes = true;
+		ro.orthoSymMode = 0;
+		ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro));
+		std::cout << "[diag] stage2 remesh nv=" << mesh.n_vertices()
+				  << " apac=" << meshApac(mesh) << " cross="
+				  << xtpms::countOrthoMirrorCrossEdges(mesh, 0, 1e-5)
+				  << " bnd=" << countBoundaryEdges(mesh) << " chi=" << eulerChi(mesh) << "\n";
+		planeStats(mesh, "fresh_remesh", 1e-5);
+		xtpms::PeriodicTriMesh afterRemesh = mesh;
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(mesh, &st);
+		std::cout << std::setprecision(8) << "[diag] stage5 rebuild bnd="
+				  << countBoundaryEdges(mesh) << " chi=" << eulerChi(mesh)
+				  << " rejected=" << st.rejected << " domainA=" << st.domainArea
+				  << " orbitA=" << st.orbitAreaBeforeWeld << " ratio="
+				  << (st.domainArea > 0 ? st.orbitAreaBeforeWeld / st.domainArea : 0.0)
+				  << " nv=" << mesh.n_vertices() << "\n";
+		if (countBoundaryEdges(mesh) == 0)
+			std::cout << "[diag] stage5 apac=" << meshApac(mesh) << "\n";
+
+		// Oh path on same remeshed geometry
+		xtpms::PeriodicTriMesh mc = afterRemesh;
+		{
+			xtpms::SymmetryPatch s8;
+			s8.mode = xtpms::OrthoSymmetryMode::Eighth;
+			s8.rebuild(mc); // ensure closed if previous failed? use afterRemesh copy
+		}
+		mc = afterRemesh;
+		// Re-remesh with Oh locks from a warm Oh cell
+		{
+			auto moh = makeClosedAxisCylinders(hp, 0.34, 24);
+			xtpms::SymmetryPatch wh;
+			wh.mode = xtpms::OrthoSymmetryMode::Cubic48;
+			wh.rebuild(moh);
+			xtpms::RemeshOptions ro48 = ro;
+			ro48.orthoSymMode = 1;
+			ASSERT_TRUE(xtpms::delaunayRemesh(moh, ro48));
+			std::cout << "[diag] Oh remesh nv=" << moh.n_vertices() << " cross="
+					  << xtpms::countOrthoMirrorCrossEdges(moh, 1, 1e-5)
+					  << " bnd=" << countBoundaryEdges(moh) << "\n";
+			xtpms::SymmetryPatch s48;
+			s48.mode = xtpms::OrthoSymmetryMode::Cubic48;
+			xtpms::SymRebuildStats st48;
+			s48.rebuild(moh, &st48);
+			std::cout << "[diag] Oh rebuild bnd=" << countBoundaryEdges(moh)
+					  << " chi=" << eulerChi(moh) << " rejected=" << st48.rejected
+					  << " domainA=" << st48.domainArea
+					  << " orbitA=" << st48.orbitAreaBeforeWeld << " ratio="
+					  << (st48.domainArea > 0 ? st48.orbitAreaBeforeWeld / st48.domainArea : 0.0)
+					  << "\n";
+		}
+	}
+}
+
+// Fine remesh target≈0.011 (avgEdge/4): must stay closed and climb AAC with maxIter=200.
+TEST(SymmetryPatch, FineMesh0011Rerun) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const int res = 24;
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_NO_SYM_PLANE_LOCK", "");
+	xtpmsSetEnv("XTPMS_LOG_PLANE_DRIFT", "1");
+
+	auto seed = makeClosedAxisCylinders(hp, 0.34, res);
+	ASSERT_EQ(countBoundaryEdges(seed), 0);
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : seed.edges()) {
+		auto he = seed.halfedge_handle(eh, 0);
+		edgeSum += seed.wrapVector(seed.point(seed.to_vertex_handle(he)) -
+								   seed.point(seed.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+	const double tgt = avgEdge * 0.25; // ≈0.01053
+	std::cout << std::setprecision(8) << "[fine0011] avgEdge=" << avgEdge << " target=" << tgt
+			  << "\n";
+
+	const xtpms::OrthoSymmetryMode modes[] = {xtpms::OrthoSymmetryMode::Eighth,
+											  xtpms::OrthoSymmetryMode::Cubic48};
+	const char* names[] = {"1/8", "Oh/48"};
+	const std::filesystem::path outRoot = std::filesystem::path(
+		R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\edge_sweep\fine0011)");
+	std::filesystem::create_directories(outRoot);
+
+	// Default: both 1/8 and Oh. XTPMS_FINE0011_OH_ONLY=1 skips Eighth (faster Oh debug).
+	const int mi0 = (std::getenv("XTPMS_FINE0011_OH_ONLY") != nullptr) ? 1 : 0;
+	for (int mi = mi0; mi < 2; ++mi) {
+		auto mesh = makeClosedAxisCylinders(hp, 0.34, res);
+		xtpms::TailorADCOptions opts;
+		opts.objectiveType = "apac";
+		opts.symmetryOrtho = true;
+		opts.symmetryMode = modes[mi];
+		opts.enableRemesh = true;
+		opts.remeshInterval = 5;
+		// Fine Oh: surgery seed-excision on ~10k faces can hang; plane-drift fix is the
+		// acceptance target here. Cylinder-to-P tests still exercise surgery.
+		opts.enableSurgery = false;
+		opts.maxIter = 200;
+		opts.convergeTol = 1e-5;
+		opts.remeshOpts.outerIter = 1;
+		opts.remeshOpts.innerIter = 5;
+		opts.remeshOpts.adaptiveEps = 0.0;
+		opts.remeshOpts.targetLength = tgt;
+		opts.remeshOpts.minLength = tgt / 4.0;
+		opts.maxStep = 0.05;
+		opts.mcfWeight = 0.1;
+		opts.preconditionStrength = 1.0;
+		opts.nfLimit = 500000;
+		const auto runDir = outRoot / names[mi];
+		std::filesystem::create_directories(runDir);
+		opts.outputDir = runDir.string();
+		opts.remeshOpts.failureDumpDir = runDir.string();
+		opts.saveInterval = 50;
+
+		const auto t0 = std::chrono::steady_clock::now();
+		xtpms::tailorADC(mesh, opts);
+		const double sec =
+			std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		const int bnd = countBoundaryEdges(mesh);
+		const int chi = eulerChi(mesh);
+		double apac = 0.0;
+		if (bnd == 0) {
+			auto geom = xtpms::computeVertexGeometry(mesh);
+			Eigen::MatrixX3d u;
+			apac = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+		}
+		std::cout << std::setprecision(8) << "[fine0011] mode=" << names[mi]
+				  << " target=" << tgt << " APAC=" << apac << " nv=" << mesh.n_vertices()
+				  << " nf=" << mesh.n_faces() << " chi=" << chi << " bnd=" << bnd
+				  << " runtime_s=" << sec << "\n";
+		mesh.saveUnitCell((runDir / "final.obj").string(), /*split=*/false);
+		EXPECT_EQ(bnd, 0) << names[mi] << " must stay closed";
+		EXPECT_EQ(chi, -4) << names[mi] << " topology";
+		EXPECT_GT(apac, 0.66) << names[mi] << " should approach 2/3";
+	}
+	xtpmsSetEnv("XTPMS_LOG_PLANE_DRIFT", "");
+}
+
+// MCF+volume pipeline smoke: closed topology after a few Ortho-symmetric steps (no ADC).
+TEST(SymmetryPatch, McfVolumeSmoke) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto mesh = makeClosedAxisCylinders(hp, 0.34, 16);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), -4);
+
+	xtpms::McfVolumeOptions opts;
+	opts.maxIter = 8;
+	opts.maxStep = 0.03;
+	opts.mcfWeight = 0.1;
+	opts.enableRemesh = true;
+	opts.remeshInterval = 4;
+	opts.remeshOpts.symmetry = xtpms::RemeshSymmetry::Ortho;
+	opts.remeshOpts.outerIter = 1;
+	opts.remeshOpts.innerIter = 3;
+	opts.enableSurgery = false;
+	opts.nfLimit = 200000;
+	const auto outDir = std::filesystem::path(
+		R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\mcf_volume_smoke)");
+	std::filesystem::create_directories(outDir);
+	opts.outputDir = outDir.string();
+	opts.saveInterval = 8;
+
+	xtpms::runMcfVolumeTPMS(mesh, opts);
+	EXPECT_EQ(countBoundaryEdges(mesh), 0);
+	EXPECT_EQ(eulerChi(mesh), -4);
+	EXPECT_GT(mesh.n_faces(), 0u);
+}
+
+// Remesh target-edge sweep: same cylinder→P AAC at targetLength = avgEdge × {1, 1/2, 1/4}.
+TEST(SymmetryPatch, EdgeLengthSweepAAC) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const int res = 24;
+	xtpmsSetEnv("XTPMS_MCF_ONLY", "");
+	xtpmsSetEnv("XTPMS_MCF_VOLUME", "");
+	xtpmsSetEnv("XTPMS_MCF_VOL_TARGET", "");
+	xtpmsSetEnv("XTPMS_NO_SYM_PLANE_LOCK", "");
+
+	auto seed = makeClosedAxisCylinders(hp, 0.34, res);
+	ASSERT_EQ(countBoundaryEdges(seed), 0);
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : seed.edges()) {
+		auto he = seed.halfedge_handle(eh, 0);
+		edgeSum += seed.wrapVector(seed.point(seed.to_vertex_handle(he)) -
+								   seed.point(seed.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+	const double defaultTarget =
+		xtpms::defaultRemeshOptions(seed).targetLength;
+	std::cout << std::setprecision(8) << "[sweep] seed avgEdge=" << avgEdge
+			  << " defaultRemeshOptions.targetLength=" << defaultTarget
+			  << " (meanPeriod*0.1) seed nv=" << seed.n_vertices()
+			  << " nf=" << seed.n_faces() << "\n";
+
+	for (int pRes : {16, 24, 32, 48}) {
+		auto pref = makeClosedSchwarzP(hp, pRes);
+		double edgeP = 0.0;
+		int nE = 0;
+		for (auto eh : pref.edges()) {
+			auto he = pref.halfedge_handle(eh, 0);
+			edgeP += pref.wrapVector(pref.point(pref.to_vertex_handle(he)) -
+									 pref.point(pref.from_vertex_handle(he)))
+						 .norm();
+			++nE;
+		}
+		auto geom = xtpms::computeVertexGeometry(pref);
+		Eigen::MatrixX3d u;
+		const double ap =
+			xtpms::solveAsymptoticConductivity(pref, geom, u).trace() / 3.0;
+		std::cout << std::setprecision(8) << "[sweep] P res=" << pRes
+				  << " avgEdge=" << (nE ? edgeP / nE : 0.0) << " nv=" << pref.n_vertices()
+				  << " nf=" << pref.n_faces() << " APAC=" << ap << "\n";
+	}
+
+	const double scales[] = {1.0, 0.5, 0.25};
+	const xtpms::OrthoSymmetryMode modes[] = {xtpms::OrthoSymmetryMode::Eighth,
+											  xtpms::OrthoSymmetryMode::Cubic48};
+	const char* modeNames[] = {"1/8", "Oh/48"};
+	const std::filesystem::path outRoot = std::filesystem::path(
+		R"(c:\Users\zhangdi\source\repos\xtm\xtpms\artifacts\symmetry\edge_sweep)");
+	std::filesystem::create_directories(outRoot);
+
+	for (int mi = 0; mi < 2; ++mi) {
+		for (double sc : scales) {
+			auto mesh = makeClosedAxisCylinders(hp, 0.34, res);
+			const double tgt = avgEdge * sc;
+			xtpms::TailorADCOptions opts;
+			opts.objectiveType = "apac";
+			opts.symmetryOrtho = true;
+			opts.symmetryMode = modes[mi];
+			opts.enableRemesh = true;
+			opts.remeshInterval = 5;
+			opts.enableSurgery = true;
+			opts.surgeryInterval = 10;
+			opts.surgeryStartIter = 10;
+			opts.maxIter = 80;
+			opts.remeshOpts.outerIter = 1;
+			opts.remeshOpts.innerIter = 5;
+			opts.remeshOpts.adaptiveEps = 0.0;
+			opts.remeshOpts.targetLength = tgt;
+			opts.remeshOpts.minLength = tgt / 4.0;
+			opts.maxStep = 0.05;
+			opts.mcfWeight = 0.1;
+			opts.preconditionStrength = 1.0;
+			opts.nfLimit = 500000;
+			const auto runDir = outRoot / (std::string(modeNames[mi]) + "_s" +
+										   std::to_string(sc).substr(0, 4));
+			std::filesystem::create_directories(runDir);
+			opts.outputDir = runDir.string();
+			opts.remeshOpts.failureDumpDir = runDir.string();
+			opts.saveInterval = 40;
+
+			const auto t0 = std::chrono::steady_clock::now();
+			xtpms::tailorADC(mesh, opts);
+			const auto t1 = std::chrono::steady_clock::now();
+			const double sec =
+				std::chrono::duration<double>(t1 - t0).count();
+
+			double apac = 0.0;
+			{
+				auto geom = xtpms::computeVertexGeometry(mesh);
+				Eigen::MatrixX3d u;
+				apac = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+			}
+			double edgeFin = 0.0;
+			int nFin = 0;
+			for (auto eh : mesh.edges()) {
+				auto he = mesh.halfedge_handle(eh, 0);
+				edgeFin += mesh.wrapVector(mesh.point(mesh.to_vertex_handle(he)) -
+										   mesh.point(mesh.from_vertex_handle(he)))
+							   .norm();
+				++nFin;
+			}
+			std::cout << std::setprecision(8) << "[sweep] mode=" << modeNames[mi]
+					  << " scale=" << sc << " targetLen=" << tgt
+					  << " finalAvgEdge=" << (nFin ? edgeFin / nFin : 0.0)
+					  << " nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces()
+					  << " APAC=" << apac << " chi=" << eulerChi(mesh)
+					  << " bnd=" << countBoundaryEdges(mesh) << " runtime_s=" << sec
+					  << "\n";
+			mesh.saveUnitCell((runDir / "final.obj").string(), /*split=*/false);
+		}
+	}
+}
+
+// Reproduce the remesh → sym.rebuild crack (no AAC loop) and dump the failing mesh.
+TEST(SymmetryPatch, DumpCylinderRemeshRebuildFailure) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto mesh = makeClosedAxisCylinders(hp, 0.34, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+
+	double edgeSum = 0.0;
+	int edgeCount = 0;
+	for (auto eh : mesh.edges()) {
+		auto he = mesh.halfedge_handle(eh, 0);
+		edgeSum += mesh.wrapVector(mesh.point(mesh.to_vertex_handle(he)) -
+								   mesh.point(mesh.from_vertex_handle(he)))
+					   .norm();
+		++edgeCount;
+	}
+	const double avgEdge = edgeCount > 0 ? edgeSum / edgeCount : 0.05;
+
+	xtpms::RemeshOptions ro;
+	ro.outerIter = 1;
+	ro.innerIter = 5;
+	ro.adaptiveEps = 0.0;
+	ro.targetLength = avgEdge;
+	ro.minLength = avgEdge / 4.0;
+	ro.lockOrthoSymPlanes = true;
+
+	const std::filesystem::path mediaDir = std::filesystem::path(
+		R"(c:\Users\zhangdi\AppData\Local\Cursor\AgentStores\cursor_agent_stores\bc-057c7ea2-4345-4112-bc07-21f76a00781e\files\media)");
+	std::filesystem::create_directories(mediaDir);
+	const std::filesystem::path failPath = mediaDir / "complex-edge-failure.obj";
+	xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
+
+	auto remeshOnceRebuild = [&](xtpms::OrthoSymmetryMode mode, const char* tag) -> bool {
+		auto m = makeClosedAxisCylinders(hp, 0.34, 24);
+		xtpms::SymmetryPatch sym;
+		sym.enabled = true;
+		sym.mode = mode;
+		// Match tailorADC: warm rebuild so remesh only micro-perturbs mirror verts.
+		sym.rebuild(m);
+		if (countBoundaryEdges(m) != 0 || eulerChi(m) != -4)
+			return false;
+		ro.orthoSymMode = (mode == xtpms::OrthoSymmetryMode::Cubic48) ? 1 : 0;
+		std::cout << "[dump] " << tag << " after_warm mirrorCross="
+				  << xtpms::countOrthoMirrorCrossEdges(m, ro.orthoSymMode, 1e-5) << "\n";
+		if (!xtpms::delaunayRemesh(m, ro))
+			return false;
+		std::cout << "[dump] " << tag << " after_remesh mirrorCross="
+				  << xtpms::countOrthoMirrorCrossEdges(m, ro.orthoSymMode, 1e-5) << "\n";
+		EXPECT_EQ(xtpms::countOrthoMirrorCrossEdges(m, ro.orthoSymMode, 1e-5), 0)
+			<< tag << " locked remesh must leave 0 periodic mirror-crossing edges";
+		sym.rebuild(m);
+		const int bnd = countBoundaryEdges(m);
+		const int chi = eulerChi(m);
+		std::cout << "[dump] " << tag << " remesh+rebuild bnd=" << bnd << " chi=" << chi
+				  << " nv=" << m.n_vertices() << " nf=" << m.n_faces() << "\n";
+		if (bnd != 0 || chi != -4)
+			return false;
+		// Second rebuild without remesh (AAC non-remesh iters).
+		sym.rebuild(m);
+		const int bnd2 = countBoundaryEdges(m);
+		const int chi2 = eulerChi(m);
+		std::cout << "[dump] " << tag << " rebuild-again bnd=" << bnd2 << " chi=" << chi2 << "\n";
+		if (bnd2 == 0 && chi2 == -4)
+			m.saveUnitCell((mediaDir / (std::string("remesh-rebuild-") + tag + ".obj")).string(),
+						   /*split=*/true);
+		return bnd2 == 0 && chi2 == -4;
+	};
+
+	xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
+	const bool eighthOk = remeshOnceRebuild(xtpms::OrthoSymmetryMode::Eighth, "eighth");
+	xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", "");
+	const bool cubicOk = remeshOnceRebuild(xtpms::OrthoSymmetryMode::Cubic48, "cubic48");
+	std::cout << "[dump] eighth_close=" << eighthOk << " cubic48_close=" << cubicOk << "\n";
+	EXPECT_TRUE(eighthOk || cubicOk) << "remesh+rebuild must close in Eighth or Cubic48";
+	if (!eighthOk && !std::filesystem::exists(failPath)) {
+		auto m = makeClosedAxisCylinders(hp, 0.34, 24);
+		(void)xtpms::delaunayRemesh(m, ro);
+		xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", failPath.string().c_str());
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		sym.rebuild(m);
+		xtpmsSetEnv("XTPMS_SYM_FAIL_DUMP", "");
+	}
+}
+
+// Eighth rebuild must preserve χ/bnd on prerebuild dumps (and on a synthetic period-drift
+// case). Documents the 1_8_fourier_013 failure: incomplete pe tags → L/0 under-weld →
+// false manifold splits raising χ (−6→+2) or leaving bnd>0.
+TEST(SymmetryPatch, EighthRebuildPreservesChiOnPeriodDrift) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	auto mesh = makeClosedSchwarzP(hp, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const int chi0 = eulerChi(mesh);
+	ASSERT_EQ(chi0, -4);
+
+	xtpms::SymmetryPatch sym0;
+	sym0.mode = xtpms::OrthoSymmetryMode::Eighth;
+	sym0.rebuild(mesh);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), chi0);
+
+	// Nudge period-face verts by remesh-scale float noise (≫0 would leave the planeEps
+	// band and is not what plane-lock projection allows). Locks must still force pe.
+	int nudged = 0;
+	for (auto vh : mesh.vertices()) {
+		Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		bool onPer = false;
+		for (int a = 0; a < 3; ++a) {
+			if (std::abs(p[a]) <= 1e-8 || std::abs(p[a] - period[a]) <= 1e-8)
+				onPer = true;
+		}
+		if (!onPer)
+			continue;
+		for (int a = 0; a < 3; ++a) {
+			if (std::abs(p[a]) <= 1e-8)
+				p[a] = 5e-6;
+			else if (std::abs(p[a] - period[a]) <= 1e-8)
+				p[a] = period[a] - 5e-6;
+		}
+		mesh.set_point(vh, xtpms::toOM(p));
+		++nudged;
+	}
+	ASSERT_GT(nudged, 0);
+
+	// Locks captured before the nudge (online remesh write-back analogue).
+	const auto locks = sym0.exportRemeshLocks();
+	ASSERT_EQ(locks.size(), mesh.n_vertices());
+	int multiPe = 0;
+	for (auto L : locks) {
+		int nP = 0;
+		for (int a = 0; a < 3; ++a)
+			if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockPx << a))
+				++nP;
+		if (nP >= 2)
+			++multiPe;
+	}
+	std::cout << "[PeriodDrift] pre-nudge locks nv=" << locks.size()
+			  << " multiAxisPe=" << multiPe << "\n";
+
+	xtpms::PeriodicTriMesh meshGeom = mesh;
+	xtpms::SymmetryPatch symGeom;
+	symGeom.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats stGeom;
+	symGeom.rebuild(meshGeom, &stGeom);
+	std::cout << "[PeriodDrift] geometry-rebuild after nudge bnd="
+			  << countBoundaryEdges(meshGeom) << " chi=" << eulerChi(meshGeom) << "\n";
+
+	xtpms::SymmetryPatch sym1;
+	sym1.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st;
+	sym1.rebuild(mesh, &st, &locks);
+	EXPECT_EQ(countBoundaryEdges(mesh), 0) << "Eighth rebuild must close after period drift (with locks)";
+	EXPECT_EQ(eulerChi(mesh), chi0) << "Eighth rebuild must preserve χ after period drift (with locks)";
+	EXPECT_EQ(st.rejected, 0);
+}
+
+// rebuild(rebuild(x)) must be idempotent on an already-closed symmetric cell:
+// same χ, bnd==0. Covers the 001 seed abort where discovery warm.rebuild closed
+// the cell, then tailorADC's initial symmetrize rebuilt again without pe/mi locks
+// and opened (bnd=3816, χ −10→−12).
+TEST(SymmetryPatch, EighthRebuildIdempotentOnClosedCell) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto mesh = makeClosedSchwarzP(hp, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const int chiSeed = eulerChi(mesh);
+	ASSERT_EQ(chiSeed, -4);
+
+	xtpms::SymmetryPatch sym0;
+	sym0.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st0;
+	sym0.rebuild(mesh, &st0);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0) << "first rebuild must close";
+	ASSERT_EQ(eulerChi(mesh), chiSeed);
+	const int nv1 = static_cast<int>(mesh.n_vertices());
+	const int nf1 = static_cast<int>(mesh.n_faces());
+	const int chi1 = eulerChi(mesh);
+	const auto locks = sym0.exportRemeshLocks();
+	ASSERT_EQ(static_cast<int>(locks.size()), nv1);
+	int nPe = 0, nMi = 0;
+	for (auto L : locks) {
+		if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockPx | xtpms::kSymLockPy |
+												   xtpms::kSymLockPz))
+			++nPe;
+		if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockCx | xtpms::kSymLockCy |
+												   xtpms::kSymLockCz))
+			++nMi;
+	}
+	ASSERT_GT(nPe, 0) << "closed Eighth cell must tag period-face verts";
+	ASSERT_GT(nMi, 0) << "closed Eighth cell must tag mirror-plane verts";
+	std::cout << "[idempotent] after1 nv=" << nv1 << " nf=" << nf1 << " chi=" << chi1
+			  << " peTagged=" << nPe << " miTagged=" << nMi << "\n";
+
+	// (A) Explicit lock handoff — tailorADC / remesh path.
+	{
+		xtpms::PeriodicTriMesh m = mesh;
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(m, &st, &locks);
+		EXPECT_EQ(countBoundaryEdges(m), 0) << "lock-handoff second rebuild must stay closed";
+		EXPECT_EQ(eulerChi(m), chi1) << "lock-handoff second rebuild must preserve χ";
+		EXPECT_EQ(static_cast<int>(m.n_vertices()), nv1);
+		EXPECT_EQ(static_cast<int>(m.n_faces()), nf1);
+		EXPECT_EQ(st.rejected, 0);
+	}
+
+	// (B) Bare rebuild(rebuild(x)) on the same mesh — v:inSymLock written by rebuild #1.
+	{
+		OpenMesh::VPropHandleT<std::uint16_t> prop;
+		ASSERT_TRUE(mesh.get_property_handle(prop, "v:inSymLock"))
+			<< "first rebuild must leave v:inSymLock on the mesh for idempotent re-entry";
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		sym.rebuild(mesh, &st); // no explicit locks
+		EXPECT_EQ(countBoundaryEdges(mesh), 0) << "bare second rebuild must stay closed";
+		EXPECT_EQ(eulerChi(mesh), chi1) << "bare second rebuild must preserve χ";
+		EXPECT_EQ(static_cast<int>(mesh.n_vertices()), nv1);
+		EXPECT_EQ(static_cast<int>(mesh.n_faces()), nf1);
+		EXPECT_EQ(st.rejected, 0);
+	}
+}
+
+TEST(SymmetryPatch, EighthRebuildPreservesChiOnPrerebuildDumps) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	int chiExpect = -6; // overridden per dump from loaded mesh χ
+	std::vector<std::filesystem::path> dumps;
+	if (const char* dir = std::getenv("XTPMS_EIGHTH_DUMP_DIR")) {
+		for (auto& e : std::filesystem::directory_iterator(dir)) {
+			const auto name = e.path().filename().string();
+			if (e.path().extension() == ".obj" && name.find("prerebuild") != std::string::npos &&
+				name.find("_domain") == std::string::npos)
+				dumps.push_back(e.path());
+		}
+		std::sort(dumps.begin(), dumps.end());
+	}
+	const auto localDir = std::filesystem::path("tests/data/symmetry_eighth");
+	if (dumps.empty() && std::filesystem::exists(localDir)) {
+		for (auto& e : std::filesystem::directory_iterator(localDir)) {
+			if (e.path().extension() == ".obj" &&
+				e.path().filename().string().find("_domain") == std::string::npos)
+				dumps.push_back(e.path());
+		}
+	}
+	if (dumps.empty()) {
+		GTEST_SKIP() << "set XTPMS_EIGHTH_DUMP_DIR or add tests/data/symmetry_eighth/*.obj";
+	}
+
+	auto loadLocks = [](const std::filesystem::path& objPath, std::size_t nv)
+		-> std::vector<std::uint16_t> {
+		const auto lockPath = objPath.parent_path() /
+							  (objPath.stem().string() + "_locks.txt");
+		std::vector<std::uint16_t> locks;
+		std::ifstream in(lockPath);
+		if (!in)
+			return locks;
+		std::string line;
+		while (std::getline(in, line)) {
+			if (line.empty() || line[0] == '#')
+				continue;
+			locks.push_back(static_cast<std::uint16_t>(std::stoul(line)));
+		}
+		if (locks.size() != nv) {
+			std::cout << "[eighth-dump] locks size " << locks.size() << " != nv " << nv
+					  << " for " << lockPath << " — ignoring\n";
+			locks.clear();
+		}
+		return locks;
+	};
+
+	for (const auto& path : dumps) {
+		xtpms::PeriodicTriMesh mesh;
+		ASSERT_TRUE(OpenMesh::IO::read_mesh(mesh, path.string())) << path;
+		mesh.setHalfPeriod(hp);
+		ASSERT_EQ(countBoundaryEdges(mesh), 0) << path;
+		chiExpect = eulerChi(mesh);
+		ASSERT_TRUE(chiExpect == -4 || chiExpect == -6 || chiExpect == -10)
+			<< path << " unexpected chi=" << chiExpect;
+
+		auto locks = loadLocks(path, mesh.n_vertices());
+		const bool haveLocks = !locks.empty();
+		std::cout << "[eighth-dump] " << path.filename().string()
+				  << " nv=" << mesh.n_vertices() << " chi0=" << chiExpect
+				  << (haveLocks ? " WITH locks" : " WITHOUT locks (geometry classify)") << "\n";
+
+		// Classify pe coverage of locks (ridge second axis) when present.
+		if (haveLocks) {
+			int nPe = 0, nMultiPe = 0, nMirrorPe = 0;
+			for (auto L : locks) {
+				int nP = 0, nM = 0;
+				for (int a = 0; a < 3; ++a) {
+					if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockPx << a))
+						++nP;
+					if (L & static_cast<xtpms::SymPlaneLock>(xtpms::kSymLockCx << a))
+						++nM;
+				}
+				if (nP)
+					++nPe;
+				if (nP >= 2)
+					++nMultiPe;
+				if (nP && nM)
+					++nMirrorPe;
+			}
+			std::cout << "[eighth-dump] lock peVerts=" << nPe << " multiAxisPe=" << nMultiPe
+					  << " mirror∩period=" << nMirrorPe << "\n";
+		}
+
+		xtpms::PeriodicTriMesh meshGeom = mesh;
+		xtpms::SymmetryPatch symGeom;
+		symGeom.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats stGeom;
+		symGeom.rebuild(meshGeom, &stGeom);
+		const int bndGeom = countBoundaryEdges(meshGeom);
+		const int chiGeom = eulerChi(meshGeom);
+		std::cout << "[eighth-dump] geometry-rebuild bnd=" << bndGeom << " chi=" << chiGeom
+				  << " rejected=" << stGeom.rejected << "\n";
+
+		// Boundary-edge taxonomy on geometry rebuild (iter9: 292 slits).
+		if (bndGeom > 0) {
+			int missingPe = 0, notNearPeriod = 0, complexLikely = 0;
+			constexpr double peEps = 1e-5;
+			auto nearPeriod = [&](const Eigen::Vector3d& p) {
+				for (int a = 0; a < 3; ++a) {
+					if (std::abs(p[a]) <= peEps || std::abs(p[a] - period[a]) <= peEps)
+						return true;
+				}
+				return false;
+			};
+			for (auto eh : meshGeom.edges()) {
+				if (!meshGeom.is_boundary(eh))
+					continue;
+				auto he = meshGeom.halfedge_handle(eh, 0);
+				auto va = meshGeom.from_vertex_handle(he);
+				auto vb = meshGeom.to_vertex_handle(he);
+				const Eigen::Vector3d a = xtpms::toEig(meshGeom.point(va));
+				const Eigen::Vector3d b = xtpms::toEig(meshGeom.point(vb));
+				const bool peA = nearPeriod(a), peB = nearPeriod(b);
+				if (peA || peB)
+					++missingPe;
+				else
+					++notNearPeriod;
+				// Complex-edge leftovers often sit off period after failed add_face / disk-split.
+				if (stGeom.rejected > 0 && !peA && !peB)
+					++complexLikely;
+			}
+			std::cout << "[eighth-dump] bnd-taxonomy missingPeNear=" << missingPe
+					  << " notNearPeriod=" << notNearPeriod
+					  << " complexLikely(off-period,rejected>0)=" << complexLikely
+					  << " rejectedFaces=" << stGeom.rejected << "\n";
+		}
+
+		xtpms::SymmetryPatch sym;
+		sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+		xtpms::SymRebuildStats st;
+		if (haveLocks)
+			sym.rebuild(mesh, &st, &locks);
+		else
+			sym.rebuild(mesh, &st);
+		EXPECT_EQ(countBoundaryEdges(mesh), 0) << path;
+		EXPECT_EQ(eulerChi(mesh), chiExpect) << path;
+		EXPECT_EQ(st.rejected, 0) << path;
+		EXPECT_EQ(st.boundaryEdges, 0) << path;
+		if (haveLocks) {
+			std::cout << "[eighth-dump] lock-rebuild bnd=" << countBoundaryEdges(mesh)
+					  << " chi=" << eulerChi(mesh) << " rejected=" << st.rejected << "\n";
+		}
+	}
+}
+TEST(SymmetryPatch, Cubic48RebuildClosesPeriodicSeam) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto mesh = makeClosedSchwarzP(hp, 16);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const double area0 = meshArea(mesh);
+	double apac0 = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(mesh);
+		Eigen::MatrixX3d u;
+		apac0 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+	}
+
+	xtpms::PeriodicTriMesh eighth = mesh;
+	{
+		xtpms::SymmetryPatch sym8;
+		sym8.mode = xtpms::OrthoSymmetryMode::Eighth;
+		sym8.rebuild(eighth);
+	}
+	const double area8 = meshArea(eighth);
+	double apac8 = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(eighth);
+		Eigen::MatrixX3d u;
+		apac8 = xtpms::solveAsymptoticConductivity(eighth, geom, u).trace() / 3.0;
+	}
+
+	xtpms::SymmetryPatch sym;
+	sym.mode = xtpms::OrthoSymmetryMode::Cubic48;
+	sym.rebuild(mesh);
+
+	EXPECT_EQ(countBoundaryEdges(mesh), 0) << "Oh/48 rebuild must close the periodic seam";
+	EXPECT_EQ(eulerChi(mesh), -4);
+	EXPECT_GT(sym.octantVertices(), 0);
+	EXPECT_GT(mesh.n_faces(), 0u);
+	const double area48 = meshArea(mesh);
+	double apac48 = 0.0;
+	{
+		auto geom = xtpms::computeVertexGeometry(mesh);
+		Eigen::MatrixX3d u;
+		apac48 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+	}
+	std::cout << std::setprecision(8) << "[cubic] P area0=" << area0 << " area8=" << area8
+			  << " area48=" << area48 << " apac0=" << apac0 << " apac8=" << apac8
+			  << " apac48=" << apac48 << "\n";
+	EXPECT_NEAR(area48, area8, 0.05 * area8) << "Oh/48 welded area should match 1/8";
+	EXPECT_NEAR(apac48, apac8, 0.05) << "Oh/48 AAC should match 1/8 on P";
+
+	// Projected sensitivity: normal to axis mirrors vanishes; on x=y, fx==fy.
+	std::vector<Eigen::Vector3d> field(mesh.n_vertices(), Eigen::Vector3d(1.0, 0.5, 0.25));
+	sym.project(field);
+	int mirrorHit = 0, diagHit = 0;
+	for (auto vh : mesh.vertices()) {
+		const Eigen::Vector3d q = xtpms::toEig(mesh.point(vh)) - Eigen::Vector3d(0.5, 0.5, 0.5);
+		const auto &f = field[static_cast<std::size_t>(vh.idx())];
+		for (int a = 0; a < 3; ++a) {
+			if (std::abs(q[a]) < 1e-4 || std::abs(q[a] - 0.5) < 1e-4) {
+				++mirrorHit;
+				EXPECT_NEAR(f[a], 0.0, 1e-8);
+			}
+		}
+		if (std::abs(q[0] - q[1]) < 1e-4 && q[0] > 1e-4 && q[1] > 1e-4) {
+			++diagHit;
+			EXPECT_NEAR(f[0], f[1], 1e-8);
+		}
+	}
+	EXPECT_GT(mirrorHit, 0);
+	EXPECT_GT(diagHit, 0);
+}
+
 TEST(PeriodicMesh, SetLatticeFlipsLeftHanded) {
 	Eigen::Matrix3d A = sampleSkewLattice();
 	ASSERT_GT(A.determinant(), 0.0);
@@ -829,6 +2766,118 @@ TEST(DelaunayRemesh, GyroidRemeshPreservesClosed) {
 	EXPECT_GT(mesh.n_faces(), 0u);
 
 	OpenMesh::IO::write_mesh(mesh, "gyroid_after_remesh.obj");
+}
+
+// scale=1 must reproduce array-11064900 densify sizing:
+//   flat = 0.05·meanPeriod, minL = clamp(0.35·neck, 0.008·P, 0.0225·P), adaptEps=1.
+// Struct default adaptiveEps must not leak the old 0.6 sentinel.
+TEST(RemeshDefaults, ScaleOneMatchesArray11064900Semantics) {
+	const Vec3d hp(0.5, 0.5, 0.5);
+	auto pMesh = makeClosedSchwarzP(hp, 16);
+	auto cyl = makeClosedAxisCylinders(hp, 0.34, 16);
+	ASSERT_EQ(countBoundaryEdges(pMesh), 0);
+	ASSERT_EQ(countBoundaryEdges(cyl), 0);
+
+	EXPECT_DOUBLE_EQ(xtpms::RemeshOptions{}.adaptiveEps, 1.0);
+	EXPECT_NEAR(xtpms::ohSkeletonCoarsenLength(1.0, 1.0), 0.08, 1e-14);
+	EXPECT_NEAR(xtpms::ohSkeletonCoarsenLength(1.0, 2.0), 0.16, 1e-14);
+
+	for (auto* mesh : {&pMesh, &cyl}) {
+		const double meanPeriod = std::cbrt(mesh->latticeVolume());
+		const double neck = xtpms::estimateMinNeckRadius(*mesh);
+		const double expectMin =
+			std::clamp(0.35 * neck, 0.008 * meanPeriod, 0.0225 * meanPeriod);
+		const auto d1 = xtpms::defaultRemeshOptions(*mesh, 1.0);
+		EXPECT_NEAR(d1.targetLength, 0.05 * meanPeriod, 1e-14);
+		EXPECT_NEAR(d1.minLength, expectMin, 1e-14);
+		EXPECT_DOUBLE_EQ(d1.adaptiveEps, 1.0);
+		EXPECT_DOUBLE_EQ(d1.targetLengthScale, 1.0);
+
+		const auto d2 = xtpms::defaultRemeshOptions(*mesh, 2.0);
+		EXPECT_NEAR(d2.targetLength, 2.0 * d1.targetLength, 1e-14);
+		EXPECT_NEAR(d2.minLength, 2.0 * d1.minLength, 1e-14);
+		EXPECT_DOUBLE_EQ(d2.targetLengthScale, 2.0);
+
+		// Unscaled overload / scale omitted ≡ scale 1.
+		const auto d0 = xtpms::defaultRemeshOptions(*mesh);
+		EXPECT_NEAR(d0.targetLength, d1.targetLength, 1e-14);
+		EXPECT_NEAR(d0.minLength, d1.minLength, 1e-14);
+	}
+
+	// Remesh pass at scale=1 on coarse P MC: may refine toward flat=0.05; stay closed.
+	{
+		auto mesh = pMesh;
+		const int nv0 = int(mesh.n_vertices());
+		auto ro = xtpms::defaultRemeshOptions(mesh, 1.0);
+		EXPECT_NEAR(ro.targetLength, 0.05, 1e-14);
+		EXPECT_NEAR(ro.minLength,
+					std::clamp(0.35 * xtpms::estimateMinNeckRadius(mesh), 0.008, 0.0225),
+					1e-14);
+		ro.outerIter = 2;
+		ro.innerIter = 5;
+		ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro));
+		const int nv1 = int(mesh.n_vertices());
+		std::cout << std::setprecision(17) << "[RemeshDefaults] P remesh scale=1 nv " << nv0
+				  << "->" << nv1 << " flat=" << ro.targetLength << " min=" << ro.minLength
+				  << "\n";
+		EXPECT_EQ(countBoundaryEdges(mesh), 0);
+		EXPECT_GT(nv1, 0);
+	}
+
+	// AAC/nv: scale=1 auto path (targetLength<0) == explicit 11064900 lengths.
+	{
+		auto runArm = [&](const char* tag, bool useScale) {
+			auto mesh = cyl;
+			xtpms::TailorADCOptions opts;
+			opts.objectiveType = "apac";
+			opts.enableRemesh = true;
+			opts.remeshInterval = 5;
+			opts.enableSurgery = false;
+			opts.maxIter = 10;
+			opts.maxStep = 0.05;
+			opts.mcfWeight = 0.1;
+			opts.convergeTol = 1e-5;
+			opts.nfLimit = 300000;
+			opts.remeshOpts.outerIter = 1;
+			opts.remeshOpts.innerIter = 5;
+			if (useScale) {
+				opts.remeshOpts.targetLength = -1.0;
+				opts.remeshOpts.minLength = -1.0;
+				opts.remeshOpts.adaptiveEps = 1.0;
+				opts.remeshOpts.targetLengthScale = 1.0;
+			} else {
+				const auto d = xtpms::defaultRemeshOptions(mesh); // 11064900 formula
+				opts.remeshOpts.targetLength = d.targetLength;
+				opts.remeshOpts.minLength = d.minLength;
+				opts.remeshOpts.adaptiveEps = 1.0;
+				opts.remeshOpts.targetLengthScale = 1.0;
+			}
+			double aac0 = 0.0;
+			{
+				auto geom = xtpms::computeVertexGeometry(mesh);
+				Eigen::MatrixX3d u;
+				aac0 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+			}
+			const int nv0 = int(mesh.n_vertices());
+			xtpms::tailorADC(mesh, opts);
+			double aac1 = 0.0;
+			{
+				auto geom = xtpms::computeVertexGeometry(mesh);
+				Eigen::MatrixX3d u;
+				aac1 = xtpms::solveAsymptoticConductivity(mesh, geom, u).trace() / 3.0;
+			}
+			std::cout << std::setprecision(17) << "[RemeshDefaults] " << tag
+					  << " flat=" << xtpms::defaultRemeshOptions(cyl, 1.0).targetLength
+					  << " minL=" << xtpms::defaultRemeshOptions(cyl, 1.0).minLength
+					  << " nv " << nv0 << "->" << mesh.n_vertices() << " AAC " << aac0 << "->"
+					  << aac1 << "\n";
+			return std::make_tuple(int(mesh.n_vertices()), aac1);
+		};
+		const auto [nvA, aacA] = runArm("scale1_auto", true);
+		const auto [nvE, aacE] = runArm("explicit_11064900", false);
+		EXPECT_EQ(nvA, nvE);
+		EXPECT_NEAR(aacA, aacE, 1e-12);
+	}
 }
 
 // ──────────────────────────────────────────────────────────
@@ -3285,4 +5334,398 @@ TEST(AsymptoticConductivity, TailorAPAC_Rod3) {
 
 	EXPECT_GT(apac_after, apac_before - 0.01);
 	EXPECT_GT(mesh.n_faces(), 0u);
+}
+
+// Long-split midpoint between a Py-only and a Pz-only endpoint (neither on Py∩Pz,
+// mid in the cell interior) must NOT inherit Py or Pz. Shared locks are empty;
+// neither plane is strictly crossed (an endpoint lies on each), so the mid stays free.
+//
+// This is a lock-rule unit probe, not a closed-manifold remesh soak: a 2-face digon
+// is enough. Default maxEuclideanEdgeFrac (~0.3) would reject the long Py–Pz edge
+// at remesh_input_shift before any split runs — raise the guard for this test only.
+TEST(DelaunayRemesh, LongSplitMidPyPzEndsGetsNoPlaneLock) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	xtpms::PeriodicTriMesh mesh;
+	mesh.setHalfPeriod(Vec3d(0.5, 0.5, 0.5));
+
+	// Edge from Py (y=0) to Pz (z=0); both off the Py∩Pz ridge (x-line at y=z=0).
+	const VH vPy = mesh.add_vertex(Point(0.25, 0.0, 0.40));
+	const VH vPz = mesh.add_vertex(Point(0.25, 0.60, 0.0));
+	const VH vA = mesh.add_vertex(Point(0.85, 0.30, 0.30));
+	const VH vB = mesh.add_vertex(Point(0.05, 0.30, 0.30));
+	ASSERT_TRUE(mesh.add_face(vPy, vPz, vA).is_valid());
+	ASSERT_TRUE(mesh.add_face(vPy, vB, vPz).is_valid());
+	// Digon is intentionally open; remesh may warn on boundary edges.
+
+	std::vector<xtpms::SymPlaneLock> locks(mesh.n_vertices(), 0);
+	locks[static_cast<std::size_t>(vPy.idx())] = xtpms::kSymLockPy;
+	locks[static_cast<std::size_t>(vPz.idx())] = xtpms::kSymLockPz;
+
+	xtpms::RemeshOptions ro;
+	ro.symmetry = xtpms::RemeshSymmetry::Ortho;
+	ro.lockOrthoSymPlanes = true;
+	ro.orthoSymMode = 0;
+	ro.outerIter = 1;
+	ro.innerIter = 1;
+	ro.targetLength = 0.08; // force long-split of |Py–Pz| ≈ 0.67
+	ro.minLength = 0.02;
+	ro.splitRatio = 1.5;
+	ro.collapseRatio = 0.1; // discourage collapse for this probe
+	ro.adaptiveEps = 0.0;
+	ro.maxEuclideanEdgeFracOfMinPeriod = 2.0; // allow long probe edge through input check
+	ro.inheritedSymLocks = locks;
+
+	std::vector<xtpms::SymPlaneLock> outLocks;
+	ASSERT_TRUE(xtpms::delaunayRemesh(mesh, ro, &outLocks))
+		<< "probe remesh must run (check maxEuclideanEdgeFrac / lock setup)";
+	ASSERT_EQ(outLocks.size(), mesh.n_vertices());
+
+	// Assert specifically: new interior verts (the long-split mid) carry neither Py nor Pz.
+	int interiorNew = 0;
+	int interiorWithPyOrPz = 0;
+	for (auto vi = mesh.vertices_begin(); vi != mesh.vertices_end(); ++vi) {
+		if (mesh.status(*vi).deleted())
+			continue;
+		const auto p = mesh.point(*vi);
+		const auto L = outLocks[static_cast<std::size_t>(vi->idx())];
+		const bool onPy = std::abs(static_cast<double>(p[1])) <= 1e-8 ||
+						  std::abs(static_cast<double>(p[1]) - 1.0) <= 1e-8;
+		const bool onPz = std::abs(static_cast<double>(p[2])) <= 1e-8 ||
+						  std::abs(static_cast<double>(p[2]) - 1.0) <= 1e-8;
+		if (!onPy)
+			EXPECT_EQ(L & xtpms::kSymLockPy, 0) << "v" << vi->idx() << " p=(" << p << ")";
+		if (!onPz)
+			EXPECT_EQ(L & xtpms::kSymLockPz, 0) << "v" << vi->idx() << " p=(" << p << ")";
+		if (!onPy && !onPz) {
+			++interiorNew;
+			if (L & (xtpms::kSymLockPy | xtpms::kSymLockPz))
+				++interiorWithPyOrPz;
+		}
+	}
+	EXPECT_GT(mesh.n_vertices(), 4u) << "long-split must insert at least one mid";
+	EXPECT_GT(interiorNew, 0) << "need an interior mid to check lock inheritance";
+	EXPECT_EQ(interiorWithPyOrPz, 0) << "interior long-split mid must not inherit Py|Pz";
+}
+
+// Eighth: locked vert must not cross/land on another plane — keep old b (no snap/OR).
+TEST(SymPlaneLock, EighthPeLockedRefuseCrossOtherPeKeepsCoord) {
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	{
+		// pe×pe: continuous cross of z=0 with Py lock.
+		Eigen::Vector3d p0(0.5, 1.0, 0.01);
+		Eigen::Vector3d p1(0.5, 1.0, -0.01);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.01);
+		EXPECT_EQ(L, xtpms::kSymLockPy);
+	}
+	{
+		// pe×pe wrap hop that raw signs miss (0.0007 → 0.9999) but unfold sees.
+		Eigen::Vector3d p0(0.859, 1.0, 0.000727);
+		Eigen::Vector3d p1(0.859, 1.0, 0.999884);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.000727) << "b coord kept; no side swap via wrap";
+		EXPECT_EQ(p1[0], 0.859);
+		EXPECT_EQ(L, xtpms::kSymLockPy) << "must not OR Pz (twins would co-locate)";
+	}
+	{
+		// Exact land on z=0 also refused.
+		Eigen::Vector3d p0(0.5, 1.0, 0.01);
+		Eigen::Vector3d p1(0.5, 1.0, 0.0);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.01);
+	}
+	{
+		// Cubic/Oh48: pe faces are not mirror-equivalent — no refuse.
+		Eigen::Vector3d p0(0.5, 1.0, 0.01);
+		Eigen::Vector3d p1(0.5, 1.0, -0.01);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		EXPECT_FALSE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/false));
+		EXPECT_EQ(p1[2], -0.01);
+	}
+	{
+		// Same-side move: unchanged.
+		Eigen::Vector3d p0(0.5, 1.0, 0.2);
+		Eigen::Vector3d p1(0.5, 1.0, 0.1);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		EXPECT_FALSE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], 0.1);
+	}
+}
+
+// pe×mi / mi×mi / mi×pe — same unfold+sign+keep-old-b contract as pe×pe (014 class).
+// Cut axis must differ from the lock axis (b != a).
+TEST(SymPlaneLock, EighthLockedRefuseCrossOtherPlaneCombos) {
+	const Eigen::Vector3d period(1.0, 1.0, 1.0);
+	const double c = 0.5;
+	{
+		// pe×mi: Py-locked vert crosses Cz (z=c).
+		Eigen::Vector3d p0(0.25, 1.0, c + 0.01);
+		Eigen::Vector3d p1(0.25, 1.0, c - 0.01);
+		xtpms::SymPlaneLock L = xtpms::kSymLockPy;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[2], p0[2]);
+		EXPECT_EQ(L, xtpms::kSymLockPy);
+	}
+	{
+		// mi×mi: Cz-locked vert crosses Cy (014 marks: v14/v16 about y=c).
+		Eigen::Vector3d p0(0.123, c + 0.0001, c);
+		Eigen::Vector3d p1(0.123, c - 0.0001, c);
+		xtpms::SymPlaneLock L = xtpms::kSymLockCz;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], p0[1]);
+		EXPECT_EQ(p1[2], c);
+		EXPECT_EQ(L, xtpms::kSymLockCz);
+	}
+	{
+		// mi×pe: Cz-locked vert crosses Py@0 (other-axis pe).
+		Eigen::Vector3d p0(0.3, 0.01, c);
+		Eigen::Vector3d p1(0.3, -0.01, c);
+		xtpms::SymPlaneLock L = xtpms::kSymLockCz;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.01) << "keep old y; no cross of Py@0";
+		EXPECT_EQ(L, xtpms::kSymLockCz);
+	}
+	{
+		// mi×pe wrap: Cz lock, hop across y=0 via storage near L.
+		Eigen::Vector3d p0(0.3, 0.0005, c);
+		Eigen::Vector3d p1(0.3, 0.9995, c);
+		xtpms::SymPlaneLock L = xtpms::kSymLockCz;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.0005);
+	}
+	{
+		// Free vert crossing Cy: refuse (013/014 class — no free straddle of mi).
+		Eigen::Vector3d p0(0.123, c + 0.01, 0.4);
+		Eigen::Vector3d p1(0.123, c - 0.01, 0.4);
+		xtpms::SymPlaneLock L = 0;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], p0[1]);
+	}
+	{
+		// Free vert wrap-hop across pe@0 (013: 3849 y=+1e-4 → L-eps).
+		Eigen::Vector3d p0(0.987, 0.0001, 0.82);
+		Eigen::Vector3d p1(0.987, 0.9999, 0.82);
+		xtpms::SymPlaneLock L = 0;
+		ASSERT_TRUE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.0001) << "free must not wrap across pe";
+	}
+	{
+		// Free same-side move: ok.
+		Eigen::Vector3d p0(0.123, 0.2, 0.4);
+		Eigen::Vector3d p1(0.123, 0.1, 0.4);
+		xtpms::SymPlaneLock L = 0;
+		EXPECT_FALSE(xtpms::refuseLockedAcrossOtherPlane(p0, p1, L, period, /*peAsMirror=*/true));
+		EXPECT_EQ(p1[1], 0.1);
+	}
+}
+
+// Near-Pz free vert must stay free through Eighth rebuild (no pe-stamp / snap).
+// Reproduces 001 iter29 class: z = 1 - 7e-6 free next to Pz-locked verts.
+TEST(SymmetryPatch, EighthNearPzFreeNotPeTagged) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	const Vec3d hp(0.5, 0.5, 0.5);
+	xtpms::PeriodicTriMesh mesh;
+	mesh.setHalfPeriod(hp);
+
+	// Closed-ish patch in [0,1]^3 with one free vert hugging Pz@L.
+	const VH v0 = mesh.add_vertex(Point(0.6f, 0.6f, 1.0f));   // Pz
+	const VH v1 = mesh.add_vertex(Point(0.7f, 0.6f, 1.0f));   // Pz
+	const VH v2 = mesh.add_vertex(Point(0.65f, 0.7f, 1.0f));  // Pz
+	const VH vFree = mesh.add_vertex(Point(0.65f, 0.65f, 0.999993f)); // near Pz, free
+	const VH vIn = mesh.add_vertex(Point(0.65f, 0.65f, 0.8f)); // interior
+	mesh.add_face(v0, v1, vFree);
+	mesh.add_face(v1, v2, vFree);
+	mesh.add_face(v2, v0, vFree);
+	mesh.add_face(v0, vIn, v1);
+	mesh.add_face(v1, vIn, v2);
+	mesh.add_face(v2, vIn, v0);
+	mesh.add_face(vFree, vIn, v0);
+	mesh.add_face(vFree, v1, vIn);
+	mesh.add_face(vFree, v2, vIn);
+
+	std::vector<std::uint16_t> locks(mesh.n_vertices(), 0);
+	locks[static_cast<std::size_t>(v0.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(v1.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(v2.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(vFree.idx())] = 0;
+	locks[static_cast<std::size_t>(vIn.idx())] = 0;
+
+	const Eigen::Vector3d freeBefore = xtpms::toEig(mesh.point(vFree));
+	ASSERT_GT(freeBefore[2], 0.999);
+	ASSERT_LT(freeBefore[2], 1.0);
+
+	xtpms::SymmetryPatch sym;
+	sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st;
+	sym.rebuild(mesh, &st, &locks);
+
+	const auto outLocks = sym.exportRemeshLocks();
+	ASSERT_EQ(outLocks.size(), mesh.n_vertices());
+
+	// Every rebuilt vert that is not exactly on 0/L must not carry pe on that axis.
+	int nearPzFree = 0;
+	for (auto vh : mesh.vertices()) {
+		if (mesh.status(vh).deleted())
+			continue;
+		const Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		const auto Lbit = outLocks[static_cast<std::size_t>(vh.idx())];
+		for (int a = 0; a < 3; ++a) {
+			const double wa = p[a];
+			const bool exactPe = (wa == 0.0 || wa == 1.0);
+			const bool peBit =
+				(Lbit & static_cast<std::uint16_t>(xtpms::kSymLockPx << a)) != 0;
+			if (!exactPe) {
+				EXPECT_FALSE(peBit) << "v" << vh.idx() << " ax=" << a << " p=" << p.transpose()
+									<< " must not be pe-tagged off-plane";
+				if (a == 2 && wa > 0.999 && wa < 1.0)
+					++nearPzFree;
+			}
+		}
+	}
+	// Rebuild may move/orbit verts; at least confirm no off-plane pe tags (above).
+	(void)nearPzFree;
+	EXPECT_EQ(st.weldDupFaces, 0) << "near-pe free must not create pe-planar weld dups";
+}
+
+// Pe-planar domain triangle: pe-flip coset must be skipped (no emit+weldDup slit).
+TEST(SymmetryPatch, EighthPePlanarFaceNoOrbitDup) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	const Vec3d hp(0.5, 0.5, 0.5);
+
+	// Crafted pe-planar face on Pz@L (all three verts Pz-locked) plus an interior apex.
+	// Oriented as a tet so each edge has opposing halfedges. Stats fill before assembly.
+	xtpms::PeriodicTriMesh craft;
+	craft.setHalfPeriod(hp);
+	const VH a = craft.add_vertex(Point(0.60f, 0.60f, 1.0f));
+	const VH b = craft.add_vertex(Point(0.80f, 0.60f, 1.0f));
+	const VH c = craft.add_vertex(Point(0.70f, 0.80f, 1.0f));
+	const VH d = craft.add_vertex(Point(0.70f, 0.70f, 0.70f));
+	auto addOriented = [&](VH x, VH y, VH z) {
+		auto fh = craft.add_face(x, y, z);
+		if (!fh.is_valid())
+			fh = craft.add_face(x, z, y);
+		ASSERT_TRUE(fh.is_valid()) << "failed to add face";
+	};
+	addOriented(a, b, c); // pe-planar
+	addOriented(a, d, b);
+	addOriented(b, d, c);
+	addOriented(c, d, a);
+	std::vector<std::uint16_t> craftLocks(craft.n_vertices(), 0);
+	craftLocks[static_cast<std::size_t>(a.idx())] = xtpms::kSymLockPz;
+	craftLocks[static_cast<std::size_t>(b.idx())] = xtpms::kSymLockPz;
+	craftLocks[static_cast<std::size_t>(c.idx())] = xtpms::kSymLockPz;
+
+	xtpms::SymmetryPatch symCraft;
+	symCraft.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats stCraft;
+	symCraft.rebuild(craft, &stCraft, &craftLocks);
+	EXPECT_GT(stCraft.planarSkipped, 0)
+		<< "pe-planar triangle must skip pe-flip coset copies";
+	EXPECT_EQ(stCraft.weldDupFaces, 0)
+		<< "pe-planar pe-flip copies must be skipped, not weldDup'd";
+
+	// Closed seed regression: idempotent rebuild stays closed with no weld dups.
+	auto mesh = makeClosedSchwarzP(hp, 24);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	const int chi0 = eulerChi(mesh);
+	xtpms::SymmetryPatch sym0;
+	sym0.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st0;
+	sym0.rebuild(mesh, &st0);
+	ASSERT_EQ(countBoundaryEdges(mesh), 0);
+	ASSERT_EQ(eulerChi(mesh), chi0);
+	const auto locks = sym0.exportRemeshLocks();
+	ASSERT_EQ(locks.size(), mesh.n_vertices());
+
+	xtpms::SymmetryPatch sym1;
+	sym1.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st1;
+	sym1.rebuild(mesh, &st1, &locks);
+	EXPECT_EQ(countBoundaryEdges(mesh), 0);
+	EXPECT_EQ(eulerChi(mesh), chi0);
+	EXPECT_EQ(st1.rejected, 0);
+	EXPECT_EQ(st1.weldDupFaces, 0);
+}
+
+// Phase2 unfolds free@z≈0 to z=L+ε. That copy must NOT be clamped onto L and pe-stamped
+// (001 oct14 class). Edge/period-plane cuts may mint a new pe vert on the plane; the
+// free copy keeps its off-plane identity (no pe bit, coord not forced to L).
+TEST(SymmetryPatch, EighthOutsideFreePeriodCopyCutNotClamped) {
+	using Point = xtpms::PeriodicTriMesh::Point;
+	using VH = xtpms::PeriodicTriMesh::VertexHandle;
+	const Vec3d hp(0.5, 0.5, 0.5);
+	xtpms::PeriodicTriMesh mesh;
+	mesh.setHalfPeriod(hp);
+
+	// One wrapping triangle pe@L — free@near0 (Phase2 copies free to z≈1.000007),
+	// plus an interior apex so each edge has an opposite halfedge (OpenMesh tet).
+	const VH vPe0 = mesh.add_vertex(Point(0.62, 0.62, 1.0));
+	const VH vPe1 = mesh.add_vertex(Point(0.78, 0.62, 1.0));
+	const VH vFree = mesh.add_vertex(Point(0.70, 0.68, 7.0e-6)); // near 0, FREE
+	const VH vIn = mesh.add_vertex(Point(0.70, 0.68, 0.72));
+	auto addOriented = [&](VH x, VH y, VH z) -> bool {
+		auto fh = mesh.add_face(x, y, z);
+		if (!fh.is_valid())
+			fh = mesh.add_face(x, z, y);
+		return fh.is_valid();
+	};
+	ASSERT_TRUE(addOriented(vPe0, vPe1, vFree));
+	ASSERT_TRUE(addOriented(vPe0, vIn, vPe1));
+	ASSERT_TRUE(addOriented(vPe1, vIn, vFree));
+	ASSERT_TRUE(addOriented(vFree, vIn, vPe0));
+
+	std::vector<std::uint16_t> locks(mesh.n_vertices(), 0);
+	locks[static_cast<std::size_t>(vPe0.idx())] = xtpms::kSymLockPz;
+	locks[static_cast<std::size_t>(vPe1.idx())] = xtpms::kSymLockPz;
+
+	const double freeX = 0.70;
+	const double freeY = 0.68;
+
+	xtpms::SymmetryPatch sym;
+	sym.mode = xtpms::OrthoSymmetryMode::Eighth;
+	xtpms::SymRebuildStats st;
+	sym.rebuild(mesh, &st, &locks);
+
+	const auto outLocks = sym.exportRemeshLocks();
+	ASSERT_EQ(outLocks.size(), mesh.n_vertices());
+
+	int peCutsOnPlane = 0;
+	for (auto vh : mesh.vertices()) {
+		if (mesh.status(vh).deleted())
+			continue;
+		const Eigen::Vector3d p = xtpms::toEig(mesh.point(vh));
+		const auto Lbit = outLocks[static_cast<std::size_t>(vh.idx())];
+		for (int a = 0; a < 3; ++a) {
+			const double wa = p[a];
+			const bool exactPe = (wa == 0.0 || wa == 1.0);
+			const bool peBit =
+				(Lbit & static_cast<std::uint16_t>(xtpms::kSymLockPx << a)) != 0;
+			if (peBit) {
+				EXPECT_TRUE(exactPe)
+					<< "pe-tagged vert must lie on exact 0/L, v" << vh.idx()
+					<< " ax=" << a << " p=" << p.transpose();
+			}
+			if (!exactPe) {
+				EXPECT_FALSE(peBit) << "off-plane vert must stay free of pe, v" << vh.idx()
+									<< " ax=" << a << " p=" << p.transpose();
+			}
+		}
+		// Free-copy clamp would place peZ exactly at the free's xy on z=L.
+		const bool sameXy = std::hypot(p[0] - freeX, p[1] - freeY) < 1e-9;
+		const bool peZ =
+			(Lbit & static_cast<std::uint16_t>(xtpms::kSymLockPz)) != 0;
+		EXPECT_FALSE(sameXy && p[2] == 1.0 && peZ)
+			<< "free period-copy was clamped to pe@L at free xy (" << p.transpose()
+			<< ") — want a new cut on the plane, not stamp of the copy";
+		if (peZ && (p[2] == 0.0 || p[2] == 1.0))
+			++peCutsOnPlane;
+	}
+	EXPECT_GT(peCutsOnPlane, 0) << "expected pe verts on the period plane after cut/rebuild";
+	EXPECT_EQ(st.weldDupFaces, 0);
 }

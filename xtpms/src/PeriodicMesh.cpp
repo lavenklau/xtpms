@@ -9,8 +9,10 @@
 #include <OpenMesh/Core/IO/MeshIO.hh>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -40,6 +42,14 @@
 #include <igl/min_quad_with_fixed.h>
 
 namespace xtpms {
+
+namespace {
+MeshScrubCounters g_scrubCounters{};
+} // namespace
+
+MeshScrubCounters& meshScrubCounters() { return g_scrubCounters; }
+void resetMeshScrubCounters() { g_scrubCounters = MeshScrubCounters{}; }
+MeshScrubCounters meshScrubCountersSnapshot() { return g_scrubCounters; }
 
 namespace {
 
@@ -473,6 +483,12 @@ PeriodicTriMesh::Vec3d PeriodicTriMesh::wrapPoint(const Vec3d& p) const {
 			double pi = static_cast<double>(p[i]);
 			if (pi < -kEps || pi > period + kEps)
 				pi -= period * std::floor(pi / period);
+			// Exact boundary only: float round-trip of 0/L can land at -ulps / L+ulps.
+			// Do not snap interior points; do not map L→0 (mergePeriodBoundary needs both).
+			if (pi < 0.0 && pi >= -kEps)
+				pi = 0.0;
+			else if (pi > period && pi <= period + kEps)
+				pi = period;
 			out[i] = static_cast<DefaultTriMesh::Scalar>(pi);
 		}
 		return out;
@@ -843,14 +859,25 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 		}
 	}
 
-	// Rebuild face list, skipping degenerate triangles
+	// Rebuild face list, skipping degenerate / duplicate triangles (after L→0 weld,
+	// opposite period copies can collapse to the same indexed triangle).
 	std::vector<std::array<int, 3>> newFaces;
 	newFaces.reserve(nf);
+	std::unordered_set<std::uint64_t> faceKeys;
+	auto packFace = [](int a, int b, int c) -> std::uint64_t {
+		int v[3] = {a, b, c};
+		std::sort(v, v + 3);
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(v[0])) << 42) |
+			   (static_cast<std::uint64_t>(static_cast<std::uint32_t>(v[1])) << 21) |
+			   static_cast<std::uint64_t>(static_cast<std::uint32_t>(v[2]));
+	};
 	for (const auto& f : faces) {
 		int fa = vmap[static_cast<std::size_t>(f[0])];
 		int fb = vmap[static_cast<std::size_t>(f[1])];
 		int fc = vmap[static_cast<std::size_t>(f[2])];
 		if (fa == fb || fb == fc || fa == fc)
+			continue;
+		if (!faceKeys.insert(packFace(fa, fb, fc)).second)
 			continue;
 		newFaces.push_back({fa, fb, fc});
 	}
@@ -1039,13 +1066,30 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 											  static_cast<DefaultTriMesh::Scalar>(pt[2]))));
 	}
 	for (const auto& f : newFaces) {
-		auto fh = mesh.add_face(newVH[static_cast<std::size_t>(f[0])],
-								newVH[static_cast<std::size_t>(f[1])],
-								newVH[static_cast<std::size_t>(f[2])]);
+		VertexHandle v0 = newVH[static_cast<std::size_t>(f[0])];
+		VertexHandle v1 = newVH[static_cast<std::size_t>(f[1])];
+		VertexHandle v2 = newVH[static_cast<std::size_t>(f[2])];
+		auto fh = mesh.add_face(v0, v1, v2);
+		if (!fh.is_valid())
+			fh = mesh.add_face(v0, v2, v1);
 		if (!fh.is_valid()) {
-			mesh.add_face(newVH[static_cast<std::size_t>(f[0])],
-						  newVH[static_cast<std::size_t>(f[2])],
-						  newVH[static_cast<std::size_t>(f[1])]);
+			// Gyroid nodes after L→0 weld: try disk-splitting the highest-valence
+			// corner so the new face can share the other two vertices (and their
+			// boundary edges) with the existing sheet.
+			VertexHandle nv[3] = {v0, v1, v2};
+			int best = 0;
+			int bestVal = static_cast<int>(mesh.valence(nv[0]));
+			for (int k = 1; k < 3; ++k) {
+				const int val = static_cast<int>(mesh.valence(nv[k]));
+				if (val > bestVal) {
+					bestVal = val;
+					best = k;
+				}
+			}
+			nv[best] = mesh.add_vertex(mesh.point(nv[best]));
+			fh = mesh.add_face(nv[0], nv[1], nv[2]);
+			if (!fh.is_valid())
+				mesh.add_face(nv[0], nv[2], nv[1]);
 		}
 	}
 	mesh.garbage_collection();
@@ -1379,6 +1423,263 @@ int PeriodicTriMesh::keepLargestComponent() {
 	return nComp - 1;
 }
 
+int PeriodicTriMesh::countFaceComponents() {
+	this->request_face_status();
+	const std::size_t nf = this->n_faces();
+	if (nf == 0)
+		return 0;
+	std::vector<int> compId(nf, -1);
+	int nComp = 0;
+	for (std::size_t fi = 0; fi < nf; ++fi) {
+		if (this->status(this->face_handle(static_cast<int>(fi))).deleted())
+			continue;
+		if (compId[fi] >= 0)
+			continue;
+		std::queue<int> q;
+		q.push(static_cast<int>(fi));
+		compId[fi] = nComp;
+		while (!q.empty()) {
+			int fid = q.front();
+			q.pop();
+			auto fh = this->face_handle(fid);
+			for (auto fh_it = this->cfh_iter(fh); fh_it.is_valid(); ++fh_it) {
+				auto opp = this->opposite_halfedge_handle(*fh_it);
+				if (this->is_boundary(opp))
+					continue;
+				int adj = this->face_handle(opp).idx();
+				if (adj >= 0 && static_cast<std::size_t>(adj) < nf &&
+					!this->status(this->face_handle(adj)).deleted() &&
+					compId[static_cast<std::size_t>(adj)] < 0) {
+					compId[static_cast<std::size_t>(adj)] = nComp;
+					q.push(adj);
+				}
+			}
+		}
+		++nComp;
+	}
+	return nComp;
+}
+
+int PeriodicTriMesh::removeDuplicateFaces() {
+	this->request_face_status();
+	this->request_vertex_status();
+	this->request_edge_status();
+	this->request_halfedge_status();
+
+	std::map<std::array<int, 3>, int> first;
+	int deleted = 0;
+	for (auto f_it = this->faces_begin(); f_it != this->faces_end(); ++f_it) {
+		if (this->status(*f_it).deleted())
+			continue;
+		int idx[3], k = 0;
+		for (auto fv = this->cfv_iter(*f_it); fv.is_valid() && k < 3; ++fv)
+			idx[k++] = fv->idx();
+		if (k < 3)
+			continue;
+		std::array<int, 3> key = {idx[0], idx[1], idx[2]};
+		std::sort(key.begin(), key.end());
+		auto it = first.find(key);
+		if (it == first.end()) {
+			first.emplace(key, (*f_it).idx());
+			continue;
+		}
+		this->delete_face(*f_it, true);
+		++deleted;
+	}
+	if (deleted > 0) {
+		this->garbage_collection();
+		auto& sc = meshScrubCounters();
+		sc.duplicateFacesDeleted += static_cast<std::uint64_t>(deleted);
+		++sc.duplicateFires;
+		std::cerr << "[mesh] removeDuplicateFaces deleted=" << deleted
+				  << " (fires=" << sc.duplicateFires << " totalDel=" << sc.duplicateFacesDeleted
+				  << ")\n";
+	}
+	return deleted;
+}
+
+int PeriodicTriMesh::removeDegenerateFaces(double minArea) {
+	this->request_face_status();
+	this->request_vertex_status();
+	this->request_edge_status();
+	this->request_halfedge_status();
+	const bool dumpFaces = (std::getenv("XTPMS_DUMP_DEG_FACES") != nullptr);
+	const char* dumpPathEnv = std::getenv("XTPMS_DUMP_DEG_PATH");
+	std::ofstream dump;
+	if (dumpFaces) {
+		const std::string path =
+			dumpPathEnv ? std::string(dumpPathEnv) : std::string("deg_faces_dump.txt");
+		dump.open(path, std::ios::app);
+		dump << std::setprecision(10);
+		dump << "\n## removeDegenerateFaces minArea=" << minArea
+			 << " nv=" << this->n_vertices() << " nf=" << this->n_faces() << "\n";
+	}
+	const Eigen::Vector3d c = toEig(this->halfPeriod());
+	const Eigen::Vector3d period = 2.0 * c;
+	int deleted = 0;
+	for (auto f_it = this->faces_begin(); f_it != this->faces_end(); ++f_it) {
+		if (this->status(*f_it).deleted())
+			continue;
+		int idx[3], k = 0;
+		Eigen::Vector3d p[3];
+		for (auto fv = this->cfv_iter(*f_it); fv.is_valid() && k < 3; ++fv) {
+			idx[k] = fv->idx();
+			p[k] = toEig(this->point(*fv));
+			++k;
+		}
+		if (k < 3) {
+			this->delete_face(*f_it, true);
+			++deleted;
+			continue;
+		}
+		using VH = VertexHandle;
+		Eigen::Vector3d e1 =
+			toEig(this->wrapVector(this->point(VH(idx[1])) - this->point(VH(idx[0]))));
+		Eigen::Vector3d e2 =
+			toEig(this->wrapVector(this->point(VH(idx[2])) - this->point(VH(idx[0]))));
+		const double area = 0.5 * e1.cross(e2).norm();
+		if (area < minArea) {
+			if (dump && deleted < 20) {
+				const Eigen::Vector3d cent = (p[0] + p[1] + p[2]) / 3.0;
+				auto tag = [&](const Eigen::Vector3d& q) {
+					std::string t;
+					for (int ax = 0; ax < 3; ++ax) {
+						if (std::abs(q[ax] - c[ax]) <= 2e-3)
+							t += " m" + std::to_string(ax);
+						if (std::abs(q[ax]) <= 2e-3 || std::abs(q[ax] - period[ax]) <= 2e-3)
+							t += " p" + std::to_string(ax);
+					}
+					if (std::abs(q[0] - q[1]) <= 2e-3)
+						t += " dxy";
+					if (std::abs(q[1] - q[2]) <= 2e-3)
+						t += " dyz";
+					if (std::abs(q[0] - q[2]) <= 2e-3)
+						t += " dxz";
+					if (std::abs((q[0] - c[0]) + (q[1] - c[1])) <= 2e-3)
+						t += " dxyo";
+					if (std::abs((q[1] - c[1]) + (q[2] - c[2])) <= 2e-3)
+						t += " dyzo";
+					if (std::abs((q[0] - c[0]) + (q[2] - c[2])) <= 2e-3)
+						t += " dxzo";
+					return t;
+				};
+				dump << "  f" << (*f_it).idx() << " area=" << area << " cent=(" << cent[0]
+					 << "," << cent[1] << "," << cent[2] << ") tags=" << tag(p[0]) << " |"
+					 << tag(p[1]) << " |" << tag(p[2]) << "\n";
+				for (int i = 0; i < 3; ++i)
+					dump << "    v" << idx[i] << "=(" << p[i][0] << "," << p[i][1] << ","
+						 << p[i][2] << ")\n";
+				dump << "    lens=" << (p[1] - p[0]).norm() << "," << (p[2] - p[1]).norm()
+					 << "," << (p[0] - p[2]).norm() << "\n";
+			}
+			this->delete_face(*f_it, true);
+			++deleted;
+		}
+	}
+	if (deleted > 0) {
+		// Drop isolated vertices left by face deletion.
+		for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it)
+			if (!this->status(*v_it).deleted() && this->valence(*v_it) == 0)
+				this->delete_vertex(*v_it, false);
+		this->garbage_collection();
+		auto& sc = meshScrubCounters();
+		sc.degenerateFacesDeleted += static_cast<std::uint64_t>(deleted);
+		++sc.degenerateFires;
+		std::cerr << "[mesh] removeDegenerateFaces deleted=" << deleted
+				  << " minArea=" << minArea << " (fires=" << sc.degenerateFires
+				  << " totalDel=" << sc.degenerateFacesDeleted << ")\n";
+		if (dump)
+			dump << "  deleted_total=" << deleted << "\n";
+	}
+	return deleted;
+}
+
+int PeriodicTriMesh::removeTinyAreaComponents(double minArea) {
+	this->request_face_status();
+	this->request_vertex_status();
+	this->request_edge_status();
+	this->request_halfedge_status();
+
+	const std::size_t nf = this->n_faces();
+	if (nf == 0)
+		return 0;
+	std::vector<int> compId(nf, -1);
+	std::vector<double> compArea;
+	int nComp = 0;
+	for (std::size_t fi = 0; fi < nf; ++fi) {
+		if (this->status(this->face_handle(static_cast<int>(fi))).deleted())
+			continue;
+		if (compId[fi] >= 0)
+			continue;
+		std::queue<int> q;
+		q.push(static_cast<int>(fi));
+		compId[fi] = nComp;
+		double areaSum = 0;
+		while (!q.empty()) {
+			int fid = q.front();
+			q.pop();
+			auto fh = this->face_handle(fid);
+			int idx[3], k = 0;
+			for (auto fv = this->cfv_iter(fh); fv.is_valid() && k < 3; ++fv)
+				idx[k++] = fv->idx();
+			if (k == 3) {
+				using VH = VertexHandle;
+				Eigen::Vector3d e1 =
+					toEig(this->wrapVector(this->point(VH(idx[1])) - this->point(VH(idx[0]))));
+				Eigen::Vector3d e2 =
+					toEig(this->wrapVector(this->point(VH(idx[2])) - this->point(VH(idx[0]))));
+				areaSum += 0.5 * e1.cross(e2).norm();
+			}
+			for (auto fh_it = this->cfh_iter(fh); fh_it.is_valid(); ++fh_it) {
+				auto opp = this->opposite_halfedge_handle(*fh_it);
+				if (this->is_boundary(opp))
+					continue;
+				int adj = this->face_handle(opp).idx();
+				if (adj >= 0 && static_cast<std::size_t>(adj) < nf &&
+					compId[static_cast<std::size_t>(adj)] < 0) {
+					compId[static_cast<std::size_t>(adj)] = nComp;
+					q.push(adj);
+				}
+			}
+		}
+		compArea.push_back(areaSum);
+		++nComp;
+	}
+	if (nComp <= 1)
+		return 0;
+
+	int deleted = 0;
+	int removedComps = 0;
+	for (auto f_it = this->faces_begin(); f_it != this->faces_end(); ++f_it) {
+		if (this->status(*f_it).deleted())
+			continue;
+		const int cid = compId[static_cast<std::size_t>((*f_it).idx())];
+		if (cid < 0 || cid >= nComp)
+			continue;
+		if (compArea[static_cast<std::size_t>(cid)] < minArea) {
+			this->delete_face(*f_it, true);
+			++deleted;
+		}
+	}
+	for (double a : compArea)
+		if (a < minArea)
+			++removedComps;
+	if (deleted > 0) {
+		for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it)
+			if (!this->status(*v_it).deleted() && this->valence(*v_it) == 0)
+				this->delete_vertex(*v_it, false);
+		this->garbage_collection();
+		auto& sc = meshScrubCounters();
+		sc.tinyComponentFacesDeleted += static_cast<std::uint64_t>(deleted);
+		++sc.tinyComponentFires;
+		std::cerr << "[mesh] removeTinyAreaComponents deletedFaces=" << deleted
+				  << " removedComps=" << removedComps << " minArea=" << minArea
+				  << " (fires=" << sc.tinyComponentFires
+				  << " totalDel=" << sc.tinyComponentFacesDeleted << ")\n";
+	}
+	return deleted;
+}
+
 int PeriodicTriMesh::removeNonPeriodicIslands() {
 	this->request_vertex_status();
 	this->request_edge_status();
@@ -1550,8 +1851,37 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 						  static_cast<double>(halfPeriod_[2])};
 	const double L[3] = {2.0 * hp[0], 2.0 * hp[1], 2.0 * hp[2]};
 
+	OpenMesh::VPropHandleT<std::uint16_t> lockProp;
+	const bool haveLock = this->get_property_handle(lockProp, "v:inSymLock");
+	constexpr std::uint16_t kLockPx = 0x008;
+	auto getLock = [&](VertexHandle vh) -> std::uint16_t {
+		return haveLock ? this->property(lockProp, vh) : 0;
+	};
+	auto setLock = [&](VertexHandle vh, std::uint16_t Lbit) {
+		if (haveLock)
+			this->property(lockProp, vh) = Lbit;
+	};
+	const bool tracePe499 = (std::getenv("XTPMS_TRACE_PE499") != nullptr);
+
 	// ── Phase 1: split boundary-crossing edges at periodic boundaries ──
+	// Use wrapVector (not storage-linear) to test 0/L crossings. Skip only when
+	// an endpoint already lies on the plane. Do NOT skip merely because an
+	// adjacent face touches the plane: that dropped the opposite edges of
+	// pe-touching faces (499 star #3/#6: 21063–21069, 21067–21071).
+	//
+	// Pe-edge dual cuts (24901/24907) come from upstream pe-face mirror twin fins
+	// (21093/21095), not from Phase1. No cut-coordinate weld here (float welding;
+	// does not fix χ). Keep CutRec/DUP-CUT diagnostics under XTPMS_TRACE_PHASE2.
 	if (doSplitEdges) {
+		const bool tracePeEdge = (std::getenv("XTPMS_TRACE_PHASE2") != nullptr);
+		struct CutRec {
+			int nv = -1, axis = -1, cutSide = 0, faceAx = -1;
+			int a = -1, b = -1;
+			double p0[3]{}, p1[3]{}, c[3]{};
+			std::uint16_t la = 0, lb = 0;
+		};
+		std::vector<CutRec> peEdgeCuts;
+
 		for (int axis = 0; axis < 3; ++axis) {
 			std::vector<EdgeHandle> toSplit;
 			for (auto e_it = this->edges_begin(); e_it != this->edges_end(); ++e_it) {
@@ -1568,8 +1898,20 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 					continue;
 				if (std::abs(a1) < 1e-5 || std::abs(a1 - L[axis]) < 1e-5)
 					continue;
-				if (a1 < -1e-5 || a1 > L[axis] + 1e-5)
-					toSplit.push_back(*e_it);
+				if (!(a1 < -1e-5 || a1 > L[axis] + 1e-5))
+					continue;
+				if (tracePe499) {
+					const int ia = this->from_vertex_handle(he).idx();
+					const int ib = this->to_vertex_handle(he).idx();
+					const bool hit36 =
+						(ia == 21063 && ib == 21069) || (ia == 21069 && ib == 21063) ||
+						(ia == 21067 && ib == 21071) || (ia == 21071 && ib == 21067);
+					if (hit36)
+						std::cerr << "[trace499] Phase1 QUEUE opposite-edge axis=" << axis
+								  << " a0=" << a0 << " a1=" << a1 << " vFrom=" << ia
+								  << " vTo=" << ib << " (was faceTouchesPlane-skipped)\n";
+				}
+				toSplit.push_back(*e_it);
 			}
 
 			for (auto eh : toSplit) {
@@ -1587,140 +1929,571 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 				if (std::abs(denom) < 1e-15)
 					continue;
 				double t = (cut - a0) / denom;
-				if (t <= 1e-6) {
-					// split point nearly coincides with the from endpoint -> snap from to boundary
-					auto pp = this->point(vFrom);
-					pp[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
-					this->set_point(vFrom, pp);
-				} else if (t >= 1.0 - 1e-6) {
-					// split point nearly coincides with the to endpoint -> snap to to boundary
-					auto pp = this->point(vTo);
-					pp[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
-					this->set_point(vTo, pp);
-				} else {
+				// Never snap a near-endpoint free vert onto 0/L and pe-stamp it (that is
+				// distance snapping; classification is locks + exact 0/L only). Clamp t
+				// into (eps,1-eps) and mint a new cut vertex at the exact plane instead.
+				if (t < 1e-6)
+					t = 1e-6;
+				else if (t > 1.0 - 1e-6)
+					t = 1.0 - 1e-6;
+				{
 					Vec3d c;
 					for (int k = 0; k < 3; ++k)
 						c[k] = static_cast<DefaultTriMesh::Scalar>((1.0 - t) *
 																	   static_cast<double>(p0[k]) +
 																   t * static_cast<double>(p1[k]));
-					this->split(eh, c);
+					c[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
+					const bool cutAtL = (cut == L[axis]);
+					std::uint16_t Lshare = static_cast<std::uint16_t>(
+						(getLock(vFrom) & getLock(vTo)) | (kLockPx << axis));
+
+					int faceAx = -1;
+					bool faceAtL = false;
+					for (int b = 0; b < 3; ++b) {
+						if (b == axis)
+							continue;
+						const double b0 = static_cast<double>(p0[b]);
+						const double b1 = static_cast<double>(p1[b]);
+						const bool sharedPe =
+							(getLock(vFrom) & getLock(vTo) &
+							 static_cast<std::uint16_t>(kLockPx << b)) != 0;
+						const bool exactFace = (b0 == b1 && (b0 == 0.0 || b0 == L[b]));
+						if (!exactFace && !sharedPe)
+							continue;
+						faceAx = b;
+						faceAtL = exactFace ? (b0 == L[b])
+											: (0.5 * (b0 + b1) >= 0.5 * L[b]);
+						c[b] = static_cast<DefaultTriMesh::Scalar>(faceAtL ? L[b] : 0.0);
+						Lshare = static_cast<std::uint16_t>(Lshare | (kLockPx << b));
+						break;
+					}
+
+					VertexHandle nv = this->split(eh, c);
+					setLock(nv, Lshare);
+
+					int nPe = 0;
+					for (int b = 0; b < 3; ++b) {
+						const double cb = static_cast<double>(c[b]);
+						if (cb == 0.0 || cb == L[b] ||
+							(Lshare & static_cast<std::uint16_t>(kLockPx << b)))
+							++nPe;
+					}
+					if (nPe >= 2 || faceAx >= 0) {
+						CutRec rec;
+						rec.nv = nv.idx();
+						rec.axis = axis;
+						rec.cutSide = cutAtL ? 1 : 0;
+						rec.faceAx = faceAx;
+						rec.a = vFrom.idx();
+						rec.b = vTo.idx();
+						rec.la = getLock(vFrom);
+						rec.lb = getLock(vTo);
+						for (int k = 0; k < 3; ++k) {
+							rec.p0[k] = static_cast<double>(p0[k]);
+							rec.p1[k] = static_cast<double>(p1[k]);
+							rec.c[k] = static_cast<double>(c[k]);
+						}
+						peEdgeCuts.push_back(rec);
+						if (tracePeEdge)
+							std::cerr << "[phase1] CUT nv=" << rec.nv << " axis=" << axis
+									  << " cut=" << (cutAtL ? "L" : "0") << " faceAx="
+									  << faceAx << " edge=(" << rec.a << "," << rec.b
+									  << ") p0=(" << rec.p0[0] << "," << rec.p0[1] << ","
+									  << rec.p0[2] << ") p1=(" << rec.p1[0] << ","
+									  << rec.p1[1] << "," << rec.p1[2] << ") c=("
+									  << rec.c[0] << "," << rec.c[1] << "," << rec.c[2]
+									  << ") lock=(" << std::hex << rec.la << "," << rec.lb
+									  << std::dec << ")\n";
+					}
 				}
 			}
 			periodShift();
 		}
+
+		if (tracePeEdge || !peEdgeCuts.empty()) {
+			int nDupPairs = 0;
+			for (std::size_t i = 0; i < peEdgeCuts.size(); ++i) {
+				for (std::size_t j = i + 1; j < peEdgeCuts.size(); ++j) {
+					const auto &u = peEdgeCuts[i], &v = peEdgeCuts[j];
+					if (u.c[0] != v.c[0] || u.c[1] != v.c[1] || u.c[2] != v.c[2])
+						continue;
+					if (u.nv == v.nv)
+						continue;
+					++nDupPairs;
+					auto twinAxes = [&](const double *pa, const double *pb) {
+						int mask = 0;
+						for (int a = 0; a < 3; ++a) {
+							const double d = pb[a] - pa[a];
+							if (d == L[a] || d == -L[a])
+								mask |= (1 << a);
+						}
+						return mask;
+					};
+					const int t00 = twinAxes(u.p0, v.p0), t01 = twinAxes(u.p0, v.p1);
+					const int t10 = twinAxes(u.p1, v.p0), t11 = twinAxes(u.p1, v.p1);
+					const bool sameEdge = (u.a == v.a && u.b == v.b) ||
+										  (u.a == v.b && u.b == v.a);
+					std::cerr << "[phase1] DUP-CUT c=(" << u.c[0] << "," << u.c[1] << ","
+							  << u.c[2] << ") nvA=" << u.nv << " axisA=" << u.axis
+							  << " edgeA=(" << u.a << "," << u.b << ") nvB=" << v.nv
+							  << " axisB=" << v.axis << " edgeB=(" << v.a << "," << v.b
+							  << ") sameMeshEdge=" << (sameEdge ? 1 : 0)
+							  << " twinMask(p0A vs p0B/p1B)=" << t00 << "/" << t01
+							  << " twinMask(p1A vs p0B/p1B)=" << t10 << "/" << t11
+							  << "\n";
+				}
+			}
+			std::cerr << "[splitUnitCell] phase1 pe-edge cuts=" << peEdgeCuts.size()
+					  << " exact-pos dup-pairs=" << nDupPairs << "\n";
+		}
 		this->garbage_collection();
 	}
 
-	// ── Phase 2: dupPeriodFaces (aligned with minsurf) ──
-	// Unfold periodic-crossing faces by edge, duplicate offset vertices, so all faces lie within
-	// [0, L]
+	// ── Phase 2: period open-cell (user two-phase step A) ──
+	// Edge-unfold each face once. Strict 0/L crossings are plane-cut. Non-strict:
+	// T=0 for non-period, bbox for period/bridges, BFS on matching relative offs.
+	// Do NOT cut pe@L storage bridges at c here (v16: open area 3.08→13.4,
+	// dupFaces≈2750). Do NOT pe@0+L fold (v15). FD half-star = cut faces that
+	// cross mirror L and keep [c,L] — that cut belongs in the FD clip, after OPEN
+	// has each original face once.
 	{
 		const std::size_t nv0 = this->n_vertices();
 		std::vector<std::array<double, 3>> vpos(nv0);
+		std::vector<std::uint16_t> locks0(haveLock ? nv0 : 0, 0);
 		for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it) {
+			const std::size_t i = static_cast<std::size_t>((*v_it).idx());
 			const Vec3d& p = this->point(*v_it);
-			vpos[static_cast<std::size_t>((*v_it).idx())] = {
-				static_cast<double>(p[0]), static_cast<double>(p[1]), static_cast<double>(p[2])};
+			vpos[i] = {static_cast<double>(p[0]), static_cast<double>(p[1]),
+					   static_cast<double>(p[2])};
+			if (haveLock)
+				locks0[i] = getLock(*v_it);
 		}
 		struct F3 {
 			int v[3];
 		};
+		struct Corn {
+			double p[3];
+			int src = -1;
+			int off[3] = {0, 0, 0};
+			bool isCut = false;
+		};
+
+		std::map<std::array<int, 4>, int> copyMap;
+		std::vector<std::array<double, 3>> extraV;
+		std::vector<int> extraSrc;
+		int planeCuts = 0;
+		int bridgeMoves = 0;
+		int gaugeMismatch = 0;
+
+		auto resolveId = [&](const Corn& c) -> int {
+			if (c.isCut || c.off[0] != 0 || c.off[1] != 0 || c.off[2] != 0 || c.src < 0) {
+				const std::array<int, 4> key =
+					c.isCut ? std::array<int, 4>{
+								  -3,
+								  static_cast<int>(std::llround(c.p[0] * 1e9)),
+								  static_cast<int>(std::llround(c.p[1] * 1e9)),
+								  static_cast<int>(std::llround(c.p[2] * 1e9))}
+							: std::array<int, 4>{c.src, c.off[0], c.off[1], c.off[2]};
+				auto it = copyMap.find(key);
+				if (it != copyMap.end())
+					return it->second;
+				const int newIdx = static_cast<int>(nv0 + extraV.size());
+				copyMap.emplace(key, newIdx);
+				extraV.push_back({c.p[0], c.p[1], c.p[2]});
+				extraSrc.push_back(c.src >= 0 ? c.src : 0);
+				return newIdx;
+			}
+			return c.src;
+		};
+
+		auto emitTris = [&](const std::vector<Corn>& poly, std::vector<F3>& out) {
+			if (poly.size() < 3)
+				return;
+			for (std::size_t t = 1; t + 1 < poly.size(); ++t) {
+				F3 nf;
+				nf.v[0] = resolveId(poly[0]);
+				nf.v[1] = resolveId(poly[t]);
+				nf.v[2] = resolveId(poly[t + 1]);
+				if (nf.v[0] != nf.v[1] && nf.v[1] != nf.v[2] && nf.v[0] != nf.v[2])
+					out.push_back(nf);
+			}
+		};
+
 		std::vector<F3> flist;
-		flist.reserve(this->n_faces());
+		flist.reserve(this->n_faces() * 2);
+
+		struct ChartFace {
+			int ids[3];
+			Corn tri[3]; // relative edge-unfold, gauge T not yet applied
+			bool hasPeriod = false;
+			bool strictCut = false;
+			bool touch499 = false;
+		};
+		std::vector<ChartFace> charts;
+		charts.reserve(this->n_faces());
+
 		for (auto f_it = this->faces_begin(); f_it != this->faces_end(); ++f_it) {
 			auto fv = this->cfv_iter(*f_it);
-			int a = (*fv).idx();
+			ChartFace cf;
+			cf.ids[0] = (*fv).idx();
 			++fv;
-			int b = (*fv).idx();
+			cf.ids[1] = (*fv).idx();
 			++fv;
-			int c = (*fv).idx();
-			flist.push_back({a, b, c});
-		}
-
-		// Identify duplicated corners by (source vertex, lattice offset). A quantized position
-		// cannot separate two distinct vertices that map to the same torus point, and merging
-		// them collapses a triangle onto itself.
-		std::map<std::array<int, 4>, int> copyMap;
-
-		std::vector<std::array<double, 3>> extraV;
-
-		for (auto& f : flist) {
-			double vnew[3][3];
-			for (int j = 0; j < 3; ++j)
-				for (int k = 0; k < 3; ++k)
-					vnew[j][k] =
-						vpos[static_cast<std::size_t>(f.v[j])][static_cast<std::size_t>(k)];
-
-			// Lattice offset (in units of L) applied to each corner while unfolding.
-			int off[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
-			bool hasPeriod = false;
-			// Edge-based unfolding (aligned with minsurf dupPeriodFaces)
+			cf.ids[2] = (*fv).idx();
 			for (int j = 0; j < 3; ++j) {
-				int j1 = (j + 1) % 3;
+				cf.tri[j].src = cf.ids[j];
+				for (int k = 0; k < 3; ++k)
+					cf.tri[j].p[k] = vpos[static_cast<std::size_t>(cf.ids[j])]
+										 [static_cast<std::size_t>(k)];
+				if (cf.ids[j] == 499)
+					cf.touch499 = true;
+			}
+			for (int j = 0; j < 3; ++j) {
+				const int j1 = (j + 1) % 3;
 				for (int k = 0; k < 3; ++k) {
-					double ej = vnew[j1][k] - vnew[j][k];
+					const double ej = cf.tri[j1].p[k] - cf.tri[j].p[k];
 					if (ej < -hp[k]) {
-						vnew[j1][k] += L[k];
-						++off[j1][k];
-						hasPeriod = true;
+						cf.tri[j1].p[k] += L[k];
+						++cf.tri[j1].off[k];
+						cf.hasPeriod = true;
 					} else if (ej > hp[k]) {
-						vnew[j][k] += L[k];
-						++off[j][k];
-						hasPeriod = true;
+						cf.tri[j].p[k] += L[k];
+						++cf.tri[j].off[k];
+						cf.hasPeriod = true;
 					}
 				}
 			}
-			// Shift the whole triangle back into [0, L]
-			for (int k = 0; k < 3; ++k) {
-				double cmax = std::max({vnew[0][k], vnew[1][k], vnew[2][k]});
-				double cmin = std::min({vnew[0][k], vnew[1][k], vnew[2][k]});
-				if (cmax > L[k] + 1e-5) {
-					for (int j = 0; j < 3; ++j) {
-						vnew[j][k] -= L[k];
-						--off[j][k];
-					}
-				} else if (cmin < -1e-5) {
-					for (int j = 0; j < 3; ++j) {
-						vnew[j][k] += L[k];
-						++off[j][k];
-					}
-				}
-			}
-
-			if (hasPeriod) {
+			for (int axis = 0; axis < 3; ++axis) {
+				double cmax = -1e300, cmin = 1e300;
 				for (int j = 0; j < 3; ++j) {
-					if (off[j][0] == 0 && off[j][1] == 0 && off[j][2] == 0)
-						continue; // corner stays on its source vertex
-					const std::array<int, 4> key = {f.v[j], off[j][0], off[j][1], off[j][2]};
-					auto it = copyMap.find(key);
-					if (it != copyMap.end()) {
-						f.v[j] = it->second;
+					cmax = std::max(cmax, cf.tri[j].p[axis]);
+					cmin = std::min(cmin, cf.tri[j].p[axis]);
+				}
+				if ((cmax > L[axis] + 1e-5 && cmin < L[axis] - 1e-5) ||
+					(cmin < -1e-5 && cmax > 1e-5))
+					cf.strictCut = true;
+			}
+			charts.push_back(cf);
+		}
+
+		// ---- Strict-crossing faces: plane-cut (continuous chart), then bbox fold.
+		for (const auto& cf : charts) {
+			if (!cf.strictCut)
+				continue;
+			std::vector<std::vector<Corn>> queue{{cf.tri[0], cf.tri[1], cf.tri[2]}};
+			for (int axis = 0; axis < 3; ++axis) {
+				std::vector<std::vector<Corn>> next;
+				next.reserve(queue.size() * 2);
+				for (auto& poly : queue) {
+					double cmax = -1e300, cmin = 1e300;
+					for (const auto& c : poly) {
+						cmax = std::max(cmax, c.p[axis]);
+						cmin = std::min(cmin, c.p[axis]);
+					}
+					const bool strictL = (cmax > L[axis] + 1e-5 && cmin < L[axis] - 1e-5);
+					const bool strict0 = (cmin < -1e-5 && cmax > 1e-5);
+					if (!strictL && !strict0) {
+						next.push_back(std::move(poly));
+						continue;
+					}
+					const double cut = strictL ? L[axis] : 0.0;
+					auto interp = [&](const Corn& a, const Corn& b) {
+						const double da = a.p[axis] - cut, db = b.p[axis] - cut;
+						const double t = da / (da - db);
+						Corn q;
+						q.isCut = true;
+						q.src = (a.src >= 0) ? a.src : b.src;
+						for (int d = 0; d < 3; ++d) {
+							q.p[d] = a.p[d] + t * (b.p[d] - a.p[d]);
+							q.off[d] = 0;
+						}
+						q.p[axis] = cut;
+						return q;
+					};
+					std::vector<Corn> lo, hi;
+					const int n = static_cast<int>(poly.size());
+					for (int j = 0; j < n; ++j) {
+						const Corn& a = poly[static_cast<std::size_t>(j)];
+						const Corn& b = poly[static_cast<std::size_t>((j + 1) % n)];
+						const bool aLo = a.p[axis] < cut - 1e-15;
+						const bool aHi = a.p[axis] > cut + 1e-15;
+						const bool aOn = !aLo && !aHi;
+						const bool bLo = b.p[axis] < cut - 1e-15;
+						const bool bHi = b.p[axis] > cut + 1e-15;
+						if (aLo || aOn)
+							lo.push_back(a);
+						if (aHi || aOn)
+							hi.push_back(a);
+						if ((aLo && bHi) || (aHi && bLo)) {
+							Corn q = interp(a, b);
+							lo.push_back(q);
+							hi.push_back(q);
+						}
+					}
+					auto shiftPoly = [&](std::vector<Corn> piece, int dir) {
+						if (dir != 0) {
+							for (auto& c : piece) {
+								c.p[axis] += dir * L[axis];
+								c.off[axis] += dir;
+							}
+						}
+						return piece;
+					};
+					if (cut == L[axis]) {
+						if (lo.size() >= 3)
+							next.push_back(shiftPoly(std::move(lo), 0));
+						if (hi.size() >= 3)
+							next.push_back(shiftPoly(std::move(hi), -1));
 					} else {
-						int newIdx = static_cast<int>(nv0 + extraV.size());
-						copyMap.emplace(key, newIdx);
-						extraV.push_back({vnew[j][0], vnew[j][1], vnew[j][2]});
-						f.v[j] = newIdx;
+						if (hi.size() >= 3)
+							next.push_back(shiftPoly(std::move(hi), 0));
+						if (lo.size() >= 3)
+							next.push_back(shiftPoly(std::move(lo), +1));
+					}
+					++planeCuts;
+				}
+				queue.swap(next);
+			}
+			for (auto& poly : queue) {
+				if (poly.size() < 3)
+					continue;
+				for (int axis = 0; axis < 3; ++axis) {
+					double cmax = -1e300, cmin = 1e300;
+					for (const auto& c : poly) {
+						cmax = std::max(cmax, c.p[axis]);
+						cmin = std::min(cmin, c.p[axis]);
+					}
+					if (cmax > L[axis] + 1e-5) {
+						for (auto& c : poly) {
+							c.p[axis] -= L[axis];
+							--c.off[axis];
+						}
+					} else if (cmin < -1e-5) {
+						for (auto& c : poly) {
+							c.p[axis] += L[axis];
+							++c.off[axis];
+						}
 					}
 				}
+				emitTris(poly, flist);
 			}
 		}
 
-		// Rebuild mesh
+		// ---- Non-strict faces: edge-consistent gauge T (shared edge ⇒ same abs off).
+		std::vector<int> nsIdx;
+		nsIdx.reserve(charts.size());
+		for (int i = 0; i < static_cast<int>(charts.size()); ++i)
+			if (!charts[static_cast<std::size_t>(i)].strictCut)
+				nsIdx.push_back(i);
+		const int nNs = static_cast<int>(nsIdx.size());
+		std::map<std::pair<int, int>, std::vector<int>> edgeToNs;
+		for (int ii = 0; ii < nNs; ++ii) {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[ii])];
+			for (int e = 0; e < 3; ++e) {
+				int a = cf.ids[e], b = cf.ids[(e + 1) % 3];
+				if (a > b)
+					std::swap(a, b);
+				edgeToNs[{a, b}].push_back(ii);
+			}
+		}
+		std::vector<std::array<int, 3>> T(static_cast<std::size_t>(nNs), {0, 0, 0});
+		std::vector<char> assigned(static_cast<std::size_t>(nNs), 0);
+
+		auto cornerOf = [&](int nsIi, int src) -> int {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[nsIi])];
+			for (int j = 0; j < 3; ++j)
+				if (cf.ids[j] == src)
+					return j;
+			return -1;
+		};
+		auto absOff = [&](int nsIi, int corner, int ax) -> int {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[nsIi])];
+			return cf.tri[corner].off[ax] +
+				   T[static_cast<std::size_t>(nsIi)][static_cast<std::size_t>(ax)];
+		};
+		// Propagate T only across edges whose endpoints have the *same relative
+		// unfold offs* in both faces. A bridge unfolded to L has off=+1 on the
+		// former z≈0 verts; the true 0-side face still has off=0 on those src
+		// ids — that shared storage edge is a chart seam, not a gauge constraint.
+		// Matching across the seam floods −L into the L-side star (pe@L skip and
+		// per-face bbox −L are the single-face versions of the same mistake).
+		auto relOffEq = [&](int ii, int jj, int src) -> bool {
+			const int ci = cornerOf(ii, src);
+			const int cj = cornerOf(jj, src);
+			if (ci < 0 || cj < 0)
+				return false;
+			const auto& a = charts[static_cast<std::size_t>(nsIdx[ii])].tri[ci];
+			const auto& b = charts[static_cast<std::size_t>(nsIdx[jj])].tri[cj];
+			return a.off[0] == b.off[0] && a.off[1] == b.off[1] && a.off[2] == b.off[2];
+		};
+		auto propagateFrom = [&](int seedIi) {
+			std::queue<int> q;
+			q.push(seedIi);
+			while (!q.empty()) {
+				const int ii = q.front();
+				q.pop();
+				const auto& cf = charts[static_cast<std::size_t>(nsIdx[ii])];
+				for (int e = 0; e < 3; ++e) {
+					int a = cf.ids[e], b = cf.ids[(e + 1) % 3];
+					int ea = a, eb = b;
+					if (ea > eb)
+						std::swap(ea, eb);
+					const auto eit = edgeToNs.find({ea, eb});
+					if (eit == edgeToNs.end())
+						continue;
+					for (int jj : eit->second) {
+						if (jj == ii)
+							continue;
+						if (!relOffEq(ii, jj, a) || !relOffEq(ii, jj, b))
+							continue; // chart seam (distinct period images)
+						std::array<int, 3> want{{0, 0, 0}};
+						bool got = false;
+						bool ok = true;
+						for (int src : {a, b}) {
+							const int ci = cornerOf(ii, src);
+							const int cj = cornerOf(jj, src);
+							if (ci < 0 || cj < 0) {
+								ok = false;
+								break;
+							}
+							std::array<int, 3> cand{{0, 0, 0}};
+							for (int ax = 0; ax < 3; ++ax)
+								cand[static_cast<std::size_t>(ax)] =
+									absOff(ii, ci, ax) -
+									charts[static_cast<std::size_t>(nsIdx[jj])]
+										.tri[cj]
+										.off[ax];
+							if (!got) {
+								want = cand;
+								got = true;
+							} else if (want != cand) {
+								ok = false;
+								break;
+							}
+						}
+						if (!ok || !got) {
+							++gaugeMismatch;
+							continue;
+						}
+						if (!assigned[static_cast<std::size_t>(jj)]) {
+							T[static_cast<std::size_t>(jj)] = want;
+							assigned[static_cast<std::size_t>(jj)] = 1;
+							if (charts[static_cast<std::size_t>(nsIdx[jj])].hasPeriod)
+								++bridgeMoves;
+							q.push(jj);
+						} else if (T[static_cast<std::size_t>(jj)] != want) {
+							++gaugeMismatch;
+						}
+					}
+				}
+			}
+		};
+
+		auto bboxT = [&](int nsIi) -> std::array<int, 3> {
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[nsIi])];
+			std::array<int, 3> t{{0, 0, 0}};
+			for (int ax = 0; ax < 3; ++ax) {
+				double cmax = -1e300, cmin = 1e300;
+				for (int j = 0; j < 3; ++j) {
+					cmax = std::max(cmax, cf.tri[j].p[ax]);
+					cmin = std::min(cmin, cf.tri[j].p[ax]);
+				}
+				if (cmax > L[ax] + 1e-5)
+					t[static_cast<std::size_t>(ax)] = -1;
+				else if (cmin < -1e-5)
+					t[static_cast<std::size_t>(ax)] = +1;
+			}
+			return t;
+		};
+		// Seed one face per connected chart component, then let BFS assign every
+		// neighbor. Seeding all faces first disables the propagation entirely and
+		// leaves shared edges on different periodic images (gaugeMismatch > 0).
+		for (int ii = 0; ii < nNs; ++ii) {
+			if (assigned[static_cast<std::size_t>(ii)])
+				continue;
+			const auto& cf = charts[static_cast<std::size_t>(nsIdx[ii])];
+			if (!cf.hasPeriod) {
+				T[static_cast<std::size_t>(ii)] = {0, 0, 0};
+			} else {
+				T[static_cast<std::size_t>(ii)] = bboxT(ii);
+				++bridgeMoves;
+			}
+			assigned[static_cast<std::size_t>(ii)] = 1;
+			propagateFrom(ii);
+		}
+
+		for (int ii = 0; ii < nNs; ++ii) {
+			const int ci = nsIdx[ii];
+			auto cf = charts[static_cast<std::size_t>(ci)];
+			const auto& t = T[static_cast<std::size_t>(ii)];
+			for (int j = 0; j < 3; ++j) {
+				for (int ax = 0; ax < 3; ++ax) {
+					cf.tri[j].p[ax] += t[static_cast<std::size_t>(ax)] * L[ax];
+					cf.tri[j].off[ax] += t[static_cast<std::size_t>(ax)];
+				}
+			}
+			if (tracePe499 && cf.touch499) {
+				std::cerr << "[trace499] gaugeEmit ids=" << cf.ids[0] << "," << cf.ids[1]
+						  << "," << cf.ids[2] << " T=" << t[0] << "," << t[1] << "," << t[2]
+						  << " hasPeriod=" << (cf.hasPeriod ? 1 : 0) << " resolved=";
+				for (int j = 0; j < 3; ++j)
+					std::cerr << resolveId(cf.tri[j]) << "(src" << cf.tri[j].src << ",off"
+							  << cf.tri[j].off[0] << cf.tri[j].off[1] << cf.tri[j].off[2]
+							  << ") ";
+				std::cerr << "\n";
+			}
+			emitTris({cf.tri[0], cf.tri[1], cf.tri[2]}, flist);
+		}
+
+		if (tracePe499) {
+			int f499 = 0;
+			for (const auto& f : flist)
+				if (f.v[0] == 499 || f.v[1] == 499 || f.v[2] == 499)
+					++f499;
+			std::cerr << "[trace499] Phase2 planeCuts=" << planeCuts
+					  << " bridgeMoves=" << bridgeMoves << " gaugeMismatch=" << gaugeMismatch
+					  << " outFaces=" << flist.size() << " facesUsingIdx499=" << f499 << "\n";
+		} else
+			std::cerr << "[splitUnitCell] periodPlaneCuts=" << planeCuts
+					  << " bridgeMoves=" << bridgeMoves << " gaugeMismatch=" << gaugeMismatch
+					  << " outFaces=" << flist.size() << "\n";
+
 		this->clear();
+		if (haveLock) {
+			if (!this->get_property_handle(lockProp, "v:inSymLock"))
+				this->add_property(lockProp, "v:inSymLock");
+		}
 		std::vector<VertexHandle> vh;
 		vh.reserve(nv0 + extraV.size());
-		for (std::size_t i = 0; i < nv0; ++i)
+		for (std::size_t i = 0; i < nv0; ++i) {
 			vh.push_back(this->add_vertex(Vec3d(static_cast<DefaultTriMesh::Scalar>(vpos[i][0]),
 												static_cast<DefaultTriMesh::Scalar>(vpos[i][1]),
 												static_cast<DefaultTriMesh::Scalar>(vpos[i][2]))));
-		for (const auto& ev : extraV)
+			if (haveLock)
+				setLock(vh.back(), locks0[i]);
+		}
+		for (std::size_t ei = 0; ei < extraV.size(); ++ei) {
+			const auto& ev = extraV[ei];
 			vh.push_back(this->add_vertex(Vec3d(static_cast<DefaultTriMesh::Scalar>(ev[0]),
 												static_cast<DefaultTriMesh::Scalar>(ev[1]),
 												static_cast<DefaultTriMesh::Scalar>(ev[2]))));
+			if (haveLock) {
+				const int src = extraSrc[ei];
+				std::uint16_t Lb =
+					(src >= 0 && static_cast<std::size_t>(src) < locks0.size())
+						? locks0[static_cast<std::size_t>(src)]
+						: 0;
+				for (int a = 0; a < 3; ++a) {
+					if (std::abs(ev[static_cast<std::size_t>(a)]) <= 1e-12 ||
+						std::abs(ev[static_cast<std::size_t>(a)] - L[a]) <= 1e-12)
+						Lb = static_cast<std::uint16_t>(Lb | (kLockPx << a));
+				}
+				setLock(vh.back(), Lb);
+			}
+		}
 		int skippedDegenerate = 0;
+		int complexFail = 0;
 		for (const auto& f : flist) {
-			// A repeated index would make add_face insert a self-loop edge and corrupt the
-			// half-edge structure.
 			if (f.v[0] == f.v[1] || f.v[1] == f.v[2] || f.v[2] == f.v[0]) {
 				++skippedDegenerate;
 				continue;
@@ -1728,14 +2501,25 @@ void PeriodicTriMesh::splitUnitCell(bool doSplitEdges) {
 			auto fh = this->add_face(vh[static_cast<std::size_t>(f.v[0])],
 									 vh[static_cast<std::size_t>(f.v[1])],
 									 vh[static_cast<std::size_t>(f.v[2])]);
-			if (!fh.is_valid())
-				this->add_face(vh[static_cast<std::size_t>(f.v[0])],
-							   vh[static_cast<std::size_t>(f.v[2])],
-							   vh[static_cast<std::size_t>(f.v[1])]);
+			if (!fh.is_valid()) {
+				fh = this->add_face(vh[static_cast<std::size_t>(f.v[0])],
+									vh[static_cast<std::size_t>(f.v[2])],
+									vh[static_cast<std::size_t>(f.v[1])]);
+				if (!fh.is_valid())
+					++complexFail;
+			}
 		}
-		if (skippedDegenerate > 0) {
-			std::cerr << "[splitUnitCell] skipped " << skippedDegenerate
-					  << " degenerate face(s) with repeated vertices\n";
+		if (skippedDegenerate > 0 || complexFail > 0) {
+			std::cerr << "[splitUnitCell] skippedDegenerate=" << skippedDegenerate
+					  << " complexFail=" << complexFail << "\n";
+		}
+		if (haveLock) {
+			int nLocked = 0;
+			for (auto v_it = this->vertices_begin(); v_it != this->vertices_end(); ++v_it)
+				if (getLock(*v_it))
+					++nLocked;
+			std::cerr << "[splitUnitCell] restored inSymLock on " << nLocked << "/"
+					  << this->n_vertices() << " verts\n";
 		}
 	}
 }
@@ -1819,6 +2603,7 @@ bool PeriodicTriMesh::saveSplitUnitCellWithSingularity(const std::string& objPat
 																	   static_cast<double>(p0[k]) +
 																   t * static_cast<double>(p1[k]));
 					}
+					c[axis] = static_cast<DefaultTriMesh::Scalar>(cut);
 					const int nvBefore = static_cast<int>(mesh.n_vertices());
 					mesh.split(eh, c);
 					if (static_cast<int>(mesh.n_vertices()) == nvBefore + 1) {
@@ -2695,7 +3480,65 @@ static int fillSurgeryHoles(PeriodicTriMesh& mesh, const std::string& postFillPr
 // surgery
 // ──────────────────────────────────────────────────────────────────────────
 
+namespace {
+// A surface that is a valid periodic heat conductor must reach both faces of the cell
+// along every axis.  After a bad excision the remaining piece can be a compact blob
+// floating inside the cell: its extent collapses and the conductivity goes to zero.
+bool spansCell(const PeriodicTriMesh &mesh) {
+	Eigen::Vector3d lo = Eigen::Vector3d::Constant(1e30), hi = Eigen::Vector3d::Constant(-1e30);
+	for (auto vh : mesh.vertices()) {
+		const auto &p = mesh.point(vh);
+		for (int a = 0; a < 3; ++a) {
+			lo[a] = std::min(lo[a], static_cast<double>(p[a]));
+			hi[a] = std::max(hi[a], static_cast<double>(p[a]));
+		}
+	}
+	const Eigen::Vector3d half = toEig(mesh.halfPeriod());
+	for (int a = 0; a < 3; ++a)
+		if (hi[a] - lo[a] < 1.6 * half[a])   // < 0.8 of the period
+			return false;
+	return true;
+}
+} // namespace
+
+namespace {
+// Genus of a closed surface (a periodic mesh is closed: the seams are wrapped edges).
+int genusOf(const PeriodicTriMesh &mesh) {
+	const int chi = static_cast<int>(mesh.n_vertices()) - static_cast<int>(mesh.n_edges()) +
+					static_cast<int>(mesh.n_faces());
+	return (2 - chi) / 2;
+}
+} // namespace
+
 bool PeriodicTriMesh::surgery(const SurgeryOptions& opts) {
+	PeriodicTriMesh backup = *this;
+	const int gBefore = genusOf(backup);
+	double tol = opts.singularityTol;
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		SurgeryOptions o = opts;
+		o.singularityTol = tol;
+		if (surgeryImpl(o)) {
+			// One pass may only remove a single handle.  A pass that takes the genus all the
+			// way down (e.g. g=3 -> g=0 in one go) has cut the network apart, which is never
+			// a local singularity excision.
+			const int gAfter = genusOf(*this);
+			if (spansCell(*this) && gAfter >= gBefore - 1)
+				return true;
+			if (gAfter < gBefore - 1)
+				std::cerr << "[surgery] rejected: genus " << gBefore << " -> " << gAfter
+						  << " in one pass; raising threshold to " << (tol * 1.6) << "\n";
+			else
+				std::cerr << "[surgery] rejected: the remaining surface no longer spans the cell "
+						  << "(network cut apart); raising threshold to " << (tol * 1.6) << "\n";
+		}
+		*this = backup;
+		tol *= 1.6;
+	}
+	std::cerr << "[surgery] giving up after 4 attempts; mesh restored\n";
+	return false;
+}
+
+bool PeriodicTriMesh::surgeryImpl(const SurgeryOptions& opts) {
 	this->request_vertex_status();
 	this->request_edge_status();
 	this->request_halfedge_status();

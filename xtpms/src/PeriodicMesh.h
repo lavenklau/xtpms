@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -158,6 +159,9 @@ public:
 
 	// Periodic boundary merging: edge matching + split alignment + vertex welding, turning a
 	// topologically non-periodic mesh into a truly periodic mesh.
+	// One excision pass with exactly the given threshold (no retry, no guard).
+	bool surgeryImpl(const SurgeryOptions& opts);
+
 	void mergePeriodBoundary(const MergeBoundaryOptions& options = MergeBoundaryOptions{});
 
 	// Wrap vertices into the fundamental domain \(A[0,1)^3\) (orthogonal: \([0, 2\cdot\mathrm{hp})\)).
@@ -174,6 +178,24 @@ public:
 	// components. Used to clean up residual islands after surgery, preventing multi-dimensional
 	// null space in the FEM Laplacian.
 	int keepLargestComponent();
+
+	/// Number of face-adjacency connected components (boundary edges break adjacency).
+	/// After mergePeriodBoundary a closed cell should report 1.
+	int countFaceComponents();
+
+	/// Delete duplicate faces that reuse the same three vertex handles (any winding).
+	/// Remesh collapses can leave opposite-winding digons on mirror planes; those make
+	/// edges non-manifold (4 faces) and later rebuilds split them into islands.
+	/// Returns the number of deleted faces.
+	int removeDuplicateFaces();
+
+	/// Delete faces whose periodic area is < minArea, then isolated vertices.
+	/// Returns the number of deleted faces.
+	int removeDegenerateFaces(double minArea);
+
+	/// Delete whole face-components whose total area is < minArea (tiny islands / digons).
+	/// Does not keepLargest — only removes small scraps. Returns deleted face count.
+	int removeTinyAreaComponents(double minArea);
 
 	// Truncate cross-period edges at periodic boundaries; the mesh is no longer periodically closed
 	// after truncation. splitEdges=true: Phase 1 splits edges at boundaries + Phase 2
@@ -197,6 +219,9 @@ public:
 
 	// Topological surgery: detect neck singularities (high curvature), remove surrounding faces,
 	// fill holes, and remove islands. Returns true if surgery was performed.
+	// Surgery with a guard: if the excision leaves a piece that no longer percolates
+	// through the cell (a compact blob, i.e. the network was cut apart), the mesh is
+	// restored and the singularity threshold is raised before retrying.
 	bool surgery(const SurgeryOptions& opts = SurgeryOptions{});
 
 	// After periodShift, edge length is the minimum-image (periodically wrapped) length.
@@ -225,5 +250,20 @@ private:
 	bool latticeOrthogonal_{true};
 	Vec3d halfPeriod_{};
 };
+
+/// Process-wide scrub counters. Cleanup passes should rarely fire once the remesh
+/// common-neighbour guard is in place; non-zero fire counts during a sweep mean
+/// another digon/island source remains.
+struct MeshScrubCounters {
+	std::uint64_t duplicateFacesDeleted{0};
+	std::uint64_t degenerateFacesDeleted{0};
+	std::uint64_t tinyComponentFacesDeleted{0};
+	std::uint64_t duplicateFires{0}; // calls with deleted > 0
+	std::uint64_t degenerateFires{0};
+	std::uint64_t tinyComponentFires{0};
+};
+MeshScrubCounters& meshScrubCounters();
+void resetMeshScrubCounters();
+MeshScrubCounters meshScrubCountersSnapshot();
 
 } // namespace xtpms

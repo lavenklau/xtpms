@@ -203,6 +203,21 @@ Eigen::Matrix3d solveAsymptoticConductivity(PeriodicTriMesh& mesh,
 
 	Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver(L);
 	if (solver.info() != Eigen::Success) {
+		// Obtuse/degenerate triangles give negative cotan weights, so L can be
+		// indefinite and the Cholesky factorisation bails out. A direct LU solve
+		// handles the indefinite system exactly; only if THAT fails is the cell
+		// really unusable.
+		Eigen::SparseLU<Eigen::SparseMatrix<double>> lu;
+		lu.compute(L);
+		if (lu.info() == Eigen::Success) {
+			std::cerr << "solveAsymptoticConductivity: LDLT failed, used SparseLU"
+					  << " nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces() << "\n";
+			outU = lu.solve(blist);
+			for (int k = 0; k < 3; ++k)
+				outU.col(k).array() -= outU.col(k).mean();
+			double As = geom.vertexAreas.sum();
+			return evaluateConductivityTensor(mesh, blist, outU, As);
+		}
 		std::cerr << "solveAsymptoticConductivity: factorization failed"
 				  << " nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces() << "\n";
 		outU = Eigen::MatrixX3d::Zero(mesh.n_vertices(), 3);
@@ -503,6 +518,16 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 	// post-step mesh that already fails rebuild — restore this instead and continue.
 	PeriodicTriMesh lastGoodSymmetric = mesh;
 	bool haveLastGood = sym.enabled;
+	// Symmetry is best effort: when a rebuild cannot deliver a closed symmetric
+	// cell (surgery left verts outside [0,L] -> mirror-clip empties it), keep the
+	// unsymmetrized cell, run a plain remesh + plain step, and retry the rebuild
+	// every iteration until it closes again. XTPMS_SYM_SOFT_FAIL=0 restores the old
+	// behaviour (restore last good symmetric cell / abort).
+	const bool symSoftFail = sym.enabled && [] {
+		const char *e = std::getenv("XTPMS_SYM_SOFT_FAIL");
+		return e == nullptr || e[0] != '0';
+	}();
+	bool symPaused = false;
 	opts.completedIters = 0;
 	opts.safetyRestoreCount = 0;
 	opts.splitFailIter = -1;
@@ -569,22 +594,26 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 	auto restoreLastGoodSymmetric = [&](const char* why, int iter) -> bool {
 		if (!haveLastGood)
 			return false;
-		mesh = lastGoodSymmetric;
-		// Re-run rebuild so SymmetryPatch maps / inherited locks match restored verts.
+		// Rebuild on a copy: a rebuild that collapses to an EMPTY cell has bnd==0
+		// and used to be accepted as a successful restore, leaving the solver with
+		// an empty mesh for every later iteration.
+		PeriodicTriMesh cand = lastGoodSymmetric;
 		if (sym.enabled) {
-			symmetrizeMesh(mesh, sym);
+			symmetrizeMesh(cand, sym);
 			int bnd = 0;
-			for (auto eh : mesh.edges())
-				if (mesh.is_boundary(eh))
+			for (auto eh : cand.edges())
+				if (cand.is_boundary(eh))
 					++bnd;
-			if (bnd > 0) {
-				std::cerr << "[tailorADC] safety restore rebuild left bnd=" << bnd
-						  << " — giving up\n";
+			if (bnd > 0 || cand.n_faces() == 0) {
+				std::cerr << "[tailorADC] safety restore rebuild failed (bnd=" << bnd
+						  << " nf=" << cand.n_faces() << ") — giving up\n";
 				return false;
 			}
-			lastGoodSymmetric = mesh;
-			refreshInheritedLocks();
+			lastGoodSymmetric = cand;
+			symPaused = false;
 		}
+		mesh = cand;
+		refreshInheritedLocks();
 		++opts.safetyRestoreCount;
 		std::cerr << "[tailorADC] safety restore lastGoodSymmetric (" << why << ") at iter "
 				  << iter << " (count=" << opts.safetyRestoreCount << ")\n";
@@ -608,7 +637,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			return static_cast<int>(m.n_vertices()) - static_cast<int>(m.n_edges()) +
 				   static_cast<int>(m.n_faces());
 		};
-		const int chi0 = meshChi(mesh);
+		int chi0 = meshChi(mesh);
 		logDrift("iter_start", iter);
 
 		// Schedule flags shared by surgery + remesh. Surgery runs first; remesh heals the
@@ -647,10 +676,15 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 																	   std::to_string(iter),
 																   dumpDir,
 																   maxFrac)) {
-					std::cerr << "tailorADC abort: excessive Euclidean edge after surgery at iter "
-							  << iter << "\n";
-					restoreBest();
-					break;
+					if (!sym.enabled) {
+						std::cerr << "tailorADC abort: excessive Euclidean edge after surgery at iter "
+								  << iter << "\n";
+						restoreBest();
+						break;
+					}
+					std::cerr << "tailorADC: excessive Euclidean edge after surgery at iter "
+							  << iter << " — drop surgery, keep cell\n";
+					mesh = beforeSurgery;
 				}
 				// Mirror-straddle / rebuild safety is checked after remesh (below), so remesh
 				// can still heal surgery scars before those asserts fire.
@@ -691,17 +725,41 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				// free vert that still carries a stale Cz from a prior rebuild.
 				retagLocksFromCoords(mesh);
 				remeshOptsIter.inheritedSymLocks = remeshOpts.inheritedSymLocks;
+				if (symPaused) {
+					// Paused symmetry: plain periodic remesh, no mirror-plane locks.
+					remeshOptsIter.symmetry = RemeshSymmetry::None;
+					remeshOptsIter.inheritedSymLocks.clear();
+				}
 			}
 			std::vector<SymPlaneLock> remeshLocks;
 			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
+				if (!sym.enabled) {
+					std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
+							  << iter << "\n";
+					restoreBest();
+					break;
+				}
 				std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
 						  << iter << "\n";
 				// Remesh already dumped its before/after; also keep pre-remesh snapshot.
 				beforeRemesh.saveUnitCell(dumpDir + "/longedge_before_remesh_iter" +
 											  std::to_string(iter) + ".obj",
 										  /*split=*/false);
-				restoreBest();
-				break;
+				mesh = beforeRemesh;
+				std::cerr << "[sym] remesh failed at iter " << iter
+						  << " — keep the pre-remesh cell and continue\n";
+				goto after_remesh;
+			}
+			if (mesh.n_faces() == 0) {
+				if (!sym.enabled) {
+					std::cerr << "tailorADC abort: remesh emptied the mesh at iter " << iter << "\n";
+					restoreBest();
+					break;
+				}
+				std::cerr << "[sym] remesh emptied the mesh at iter " << iter
+						  << " — keep the pre-remesh cell and continue\n";
+				mesh = beforeRemesh;
+				goto after_remesh;
 			}
 			if (!remeshLocks.empty())
 				remeshOpts.inheritedSymLocks = std::move(remeshLocks);
@@ -716,10 +774,16 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				mesh.mergePeriodBoundary();
 				if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
 						mesh, beforeMerge, "merge_iter" + std::to_string(iter), dumpDir, maxFrac)) {
+					if (!sym.enabled) {
+							std::cerr << "tailorADC abort: excessive Euclidean edge after merge at iter "
+								  << iter << "\n";
+							restoreBest();
+							break;
+						}
 					std::cerr << "tailorADC abort: excessive Euclidean edge after merge at iter "
 							  << iter << "\n";
-					restoreBest();
-					break;
+					mesh = beforeRemesh;
+					goto after_remesh;
 				}
 			}
 			// Clean up isolated vertices
@@ -734,12 +798,33 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				if (cleaned)
 					mesh.garbage_collection();
 			}
+			if (mesh.n_faces() == 0) {
+				std::cerr << "[sym] remesh/merge left nothing at iter " << iter
+						  << " — keep the pre-remesh cell\n";
+				mesh = beforeRemesh;
+				goto after_remesh;
+			}
 			if (!checkComponents("remesh", iter))
 				break;
 		}
 
+		after_remesh:
+		// A remesh/merge that leaves nothing behind is a failed remesh, not a
+		// reason to end the run: fall back to the pre-remesh cell and go on.
+		if (mesh.n_faces() == 0) {
+			if (!sym.enabled) {
+				std::cerr << "tailorADC abort: mesh empty after remesh at iter " << iter << "\n";
+				restoreBest();
+				break;
+			}
+			std::cerr << "[sym] mesh empty after remesh at iter " << iter
+					  << " — keep the pre-remesh cell\n";
+			mesh = beforeRemesh;
+			if (mesh.n_faces() == 0)
+				mesh = iterSnapshot;
+		}
 		// [2.4] symmetry: rebuild as check + orbit weld; report pre/post drift.
-		if (sym.enabled) {
+		if (sym.enabled && !symPaused) {
 			PeriodicTriMesh preRebuild = mesh;
 			// Discard remesh/export lock bits; retag from pre-rebuild coordinates so a
 			// free vert that drifted off a plane (Oh48 v936 qz≈0.42) cannot keep Cz.
@@ -767,7 +852,15 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			const bool assertStraddle =
 				remeshOpts.orthoSymMode == 0 && crossBefore > 0;
 			SymRebuildStats rebuildStats;
-			if (assertStraddle) {
+			if (assertStraddle && symSoftFail) {
+				// The cell crosses a mirror: forcing a rebuild on it can only fail.
+				// Pause symmetry, keep the post-remesh cell, let plain remesh/step heal it.
+				std::cerr << "[sym] pre-rebuild straddle=" << crossBefore << " at iter " << iter
+						  << " — pause symmetry (plain remesh)\n";
+				symPaused = true;
+				mesh = preRebuild;
+				refreshInheritedLocks();
+			} else if (assertStraddle) {
 				std::cerr << "[sym] pre-rebuild ASSERT straddle=" << crossBefore
 						  << " at iter " << iter
 						  << " (skip rebuild; restore closed cell)\n";
@@ -796,10 +889,13 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 						conv.stepHistory.clear();
 						continue;
 					}
-					std::cerr << "tailorADC abort: straddle>0 and cannot restore at iter "
-							  << iter << "\n";
-					restoreBest();
-					break;
+					std::cerr << "tailorADC straddle>0, cannot restore at iter "
+							  << iter << " — revert to iteration start, skip\n";
+					mesh = iterSnapshot;
+					refreshInheritedLocks();
+					conv.objHistory.clear();
+					conv.stepHistory.clear();
+					continue;
 				}
 				std::cerr << "[tailorADC] restored pre-remesh cell after straddle assert\n";
 				if (sym.enabled) {
@@ -809,19 +905,241 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				// Skip the normal post-rebuild bookkeeping below; jump to dump/step.
 			} else {
 			symmetrizeMesh(mesh, sym, &rebuildStats, &remeshOpts.inheritedSymLocks);
+			// Orbit residue: surgery cuts and near-plane flaps come back as copies
+			// carrying fresh vertex indices, so the orbit weld leaves a hole (bnd>0)
+			// together with a chi shift. Weld by position and drop the triangles
+			// that collapse or duplicate.
+			{
+				// Diagnostic only: the orbit rebuild output, unmodified. The old
+				// post-hoc position weld + mergePeriodBoundary were removed — they
+				// merged points the orbit deliberately keeps apart (chi -4 -> +8),
+				// inserted faces, and never closed the seam.
+				int bndRb = 0;
+				for (auto eh : mesh.edges())
+					if (mesh.is_boundary(eh))
+						++bndRb;
+				std::map<std::array<double, 3>, int> seen;
+				int dupGroups = 0, dupExtra = 0;
+				for (auto vh : mesh.vertices()) {
+					const auto p = toEig(mesh.point(vh));
+					std::array<double, 3> k{{p[0], p[1], p[2]}};
+					auto it = seen.find(k);
+					if (it == seen.end()) {
+						seen.emplace(k, 0);
+					} else if (++it->second == 1) {
+						++dupGroups;
+						++dupExtra;
+					} else {
+						++dupExtra;
+					}
+				}
+				std::cerr << "[stage] rebuild: nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces()
+						  << " bnd=" << bndRb << " chi=" << meshChi(mesh)
+						  << " dupGroups=" << dupGroups << " dupExtra=" << dupExtra << "\n";
+			}
 			refreshInheritedLocks();
 			std::cerr << std::setprecision(8) << "[sym] post-rebuild iter=" << iter
 					  << " drift=" << sym.maxTaggedPlaneDrift(mesh) << "\n";
 			logDrift("after_rebuild", iter);
+			if (std::getenv("XTPMS_WRAP_WELD") && mesh.n_faces() > 0) {
+				// Weld by position MODULO the period. z=L and z=0 are the same point
+				// on the torus, but raw coordinates keep them a whole period apart, so
+				// a plain position weld (any tolerance) can never close that seam.
+				const Eigen::Vector3d per = 2.0 * toEig(mesh.halfPeriod());
+				const double q = 1e6;
+				std::vector<Eigen::Vector3d> keepPos;
+				std::vector<int> newId(static_cast<std::size_t>(mesh.n_vertices()), -1);
+				std::map<std::array<long long, 3>, int> rep;
+				for (auto vh : mesh.vertices()) {
+					const auto pv = toEig(mesh.point(vh));
+					// Only boundary vertices may be the two ends of a seam; interior
+					// vertices are already consistent and must never be merged.
+					if (!mesh.is_boundary(vh)) {
+						newId[static_cast<std::size_t>(vh.idx())] =
+							static_cast<int>(keepPos.size());
+						keepPos.push_back(pv);
+						continue;
+					}
+					std::array<long long, 3> k{};
+					for (int a = 0; a < 3; ++a) {
+						const double L = per[a];
+						double c = pv[a] - std::floor(pv[a] / L) * L;
+						if (L - c < 1e-6)
+							c = 0.0;
+						k[static_cast<std::size_t>(a)] =
+							static_cast<long long>(std::llround(c * q));
+					}
+					auto it = rep.find(k);
+					if (it == rep.end()) {
+						rep.emplace(k, static_cast<int>(keepPos.size()));
+						newId[static_cast<std::size_t>(vh.idx())] =
+							static_cast<int>(keepPos.size());
+						keepPos.push_back(pv);
+					} else {
+						newId[static_cast<std::size_t>(vh.idx())] = it->second;
+					}
+				}
+				std::vector<std::array<int, 3>> nf;
+				int collapsed = 0;
+				for (auto fh : mesh.faces()) {
+					std::array<int, 3> tri{};
+					auto h0 = mesh.halfedge_handle(fh);
+					const int a = newId[static_cast<std::size_t>(mesh.from_vertex_handle(h0).idx())];
+					const int b = newId[static_cast<std::size_t>(mesh.to_vertex_handle(h0).idx())];
+					const int c = newId[static_cast<std::size_t>(
+						mesh.to_vertex_handle(mesh.next_halfedge_handle(h0)).idx())];
+					if (a < 0 || b < 0 || c < 0)
+						continue;
+					if (a == b || b == c || a == c) {
+						++collapsed;
+						continue;
+					}
+					nf.push_back({a, b, c});
+				}
+				mesh.clear();
+				std::vector<PeriodicTriMesh::VertexHandle> wv;
+				wv.reserve(keepPos.size());
+				for (const auto &pv : keepPos)
+					wv.push_back(mesh.add_vertex(DefaultTriMesh::Point(
+						static_cast<float>(pv[0]), static_cast<float>(pv[1]),
+						static_cast<float>(pv[2]))));
+				int dropped = 0;
+				for (const auto &t : nf) {
+					auto fh = mesh.add_face(wv[static_cast<std::size_t>(t[0])],
+										   wv[static_cast<std::size_t>(t[1])],
+										   wv[static_cast<std::size_t>(t[2])]);
+					if (!fh.is_valid()) {
+						fh = mesh.add_face(wv[static_cast<std::size_t>(t[0])],
+										   wv[static_cast<std::size_t>(t[2])],
+										   wv[static_cast<std::size_t>(t[1])]);
+					}
+					if (!fh.is_valid())
+						++dropped;
+				}
+				std::cerr << "[sym] wrap-weld: " << mesh.n_vertices() << " v, "
+						  << mesh.n_faces() << " f, mergedGroups=" << (keepPos.size() < newId.size() ? 1 : 0)
+						  << " collapsed=" << collapsed << " dropped=" << dropped << "\n";
+			}
+			// Guard: a rebuild that emitted a cell-spanning sliver (wrapped edge longer
+			// than maxFrac * minPeriod) is unusable. Aborting the run there loses the
+			// whole case, so go back to the mesh the iteration started from and skip
+			// this iteration (that round's surgery/remesh is dropped).
+			if (std::getenv("XTPMS_REBUILD_REVERT") != nullptr) {
+				if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
+						mesh, iterSnapshot, "rebuild_iter" + std::to_string(iter), dumpDir,
+						maxFrac)) {
+					std::cerr << "[sym] rebuild long-edge at iter " << iter
+							  << " — revert to iteration start, skip\n";
+					mesh = iterSnapshot;
+					refreshInheritedLocks();
+					conv.objHistory.clear();
+					conv.stepHistory.clear();
+					continue;
+				}
+			}
 			int bnd = 0;
 			for (auto eh : mesh.edges())
 				if (mesh.is_boundary(eh))
 					++bnd;
-			const int chi1 = meshChi(mesh);
-			if (bnd > 0 || (chi0 != 0 && chi1 != chi0)) {
+			int chi1 = meshChi(mesh);
+			// Rebuild residue: in-plane flaps and stray micro-components make the
+			// orbited cell slightly wrong (chi up by 2 per flap, a handful of boundary
+			// edges). Drop components that carry a negligible share of the area, then
+			// accept the topology the rebuild produced. Surgery that excises a handle
+			// legitimately raises chi by 2 (chi = 2-2g); such a change is accepted only
+			// while surgery is active and never by more than two handles per step.
+			if (bnd == 0) {
+				auto cellArea = [](const PeriodicTriMesh& m) {
+					double a = 0.0;
+					for (auto fh : m.faces()) {
+						auto h0 = m.halfedge_handle(fh);
+						const auto p0 = toEig(m.point(m.from_vertex_handle(h0)));
+						const auto p1 = toEig(m.point(m.to_vertex_handle(h0)));
+						const auto p2 = toEig(m.point(m.to_vertex_handle(m.next_halfedge_handle(h0))));
+						a += 0.5 * (p1 - p0).cross(p2 - p0).norm();
+					}
+					return a;
+				};
+				const double aBefore = cellArea(mesh);
+				PeriodicTriMesh pruned = mesh;
+				const int nRemoved = pruned.keepLargestComponent();
+				if (nRemoved > 0) {
+					pruned.garbage_collection();
+					const double aAfter = cellArea(pruned);
+					const double frac = aBefore > 0.0 ? (aBefore - aAfter) / aBefore : 1.0;
+					// Emit can leave closed needle shells (8 vertices, 12 faces) that span
+					// the whole cell after the pe pairing pins both ends; their total area
+					// reaches ~1% of the cell, which the plain 0.1% area gate rejects even
+					// though they are pure residue. Accept when the removed components are
+					// few faces and a small area share.
+					const long removedFaces = static_cast<long>(mesh.n_faces()) -
+											  static_cast<long>(pruned.n_faces());
+					// Residue shells are tiny closed components (12 faces, 8 vertices);
+					// judge them per component, not by their total area share, since a
+					// rebuild can emit dozens of them (3-4% of the cell area).
+					const double facesPerComp = nRemoved > 0 ? double(removedFaces) / double(nRemoved) : 1e9;
+					const bool residue = removedFaces > 0 && facesPerComp <= 16.0 && frac <= 5e-2;
+					if (pruned.n_faces() > 0 && (frac <= 1e-3 || residue)) {
+						const int chiPruned = meshChi(pruned);
+						// Adopt only when pruning does not break the topology check: residue
+						// shells can cancel real handles so chi already equals chi0, and dropping
+						// them then flips chi away from chi0 for no reason.
+						const bool topologyAlreadyRight = (chi0 != 0 && chi1 == chi0);
+						const bool pruneFixes = (chi0 == 0 || chiPruned == chi0);
+						if (!topologyAlreadyRight || pruneFixes) {
+							mesh = pruned;
+							chi1 = chiPruned;
+						}
+						std::cerr << "[sym] dropped " << nRemoved << " negligible component(s) ("
+								  << 100.0 * frac << "% of area, " << aAfter << "/" << aBefore
+								  << ") at iter " << iter << "; chi=" << chi1 << "\n";
+					}
+				}
+			}
+			if (mesh.n_faces() > 0 && bnd == 0 && chi0 != 0 && chi1 > chi0 &&
+				(chi1 - chi0) <= 4 &&
+				opts.enableSurgery && iter >= opts.surgeryStartIter) {
+				std::cerr << "[sym] surgery lowered genus at iter " << iter << ": chi " << chi0
+						  << " -> " << chi1 << " (accepted)\n";
+				chi0 = chi1;
+			}
+			if (mesh.n_faces() == 0 || bnd > 0 || (chi0 != 0 && chi1 != chi0)) {
 				std::cerr << "[tailorADC] sym.rebuild left bnd=" << bnd << " chi=" << chi1
 						  << " (was " << chi0 << ") at iter " << iter
 						  << " preRebuildMirrorCross=" << crossBefore << "\n";
+				// Dump the FAILED rebuilt cell (not the pre-rebuild one) so the open
+				// seam can be inspected offline: every boundary edge with endpoints.
+				if (const char *fd = std::getenv("XTPMS_DUMP_FAILED_REBUILD")) {
+					const std::string tag = std::string(fd) + "/failed_rebuild_iter" +
+											std::to_string(iter);
+					std::ofstream ofs(tag + ".obj");
+					ofs << std::setprecision(17);
+					for (auto vh : mesh.vertices()) {
+						const auto p = toEig(mesh.point(vh));
+						ofs << "v " << p[0] << " " << p[1] << " " << p[2] << "\n";
+					}
+					for (auto fh : mesh.faces()) {
+						ofs << "f";
+						for (auto vh : mesh.fv_range(fh))
+							ofs << " " << (vh.idx() + 1);
+						ofs << "\n";
+					}
+					std::ofstream efs(tag + "_bnd.txt");
+					efs << std::setprecision(17);
+					efs << "# va vb ax ay az bx by bz  (boundary edges of the failed rebuild)\n";
+					for (auto eh : mesh.edges()) {
+						if (!mesh.is_boundary(eh))
+							continue;
+						auto h0 = mesh.halfedge_handle(eh, 0);
+						auto va = mesh.from_vertex_handle(h0);
+						auto vb = mesh.to_vertex_handle(h0);
+						const auto a = toEig(mesh.point(va));
+						const auto b = toEig(mesh.point(vb));
+						efs << va.idx() << " " << vb.idx() << " " << a[0] << " " << a[1] << " "
+							<< a[2] << " " << b[0] << " " << b[1] << " " << b[2] << "\n";
+					}
+					std::cerr << "[tailorADC] dumped failed rebuild -> " << tag << ".obj\n";
+				}
 				// Dump the pre-rebuild (post-remesh) mesh and classify failing features.
 				// Crossing test is wrap-aware (same as countOrthoMirrorCrossEdges) so
 				// period-seam edges 0↔L are not false-positive "periodic-slot" marks.
@@ -919,6 +1237,14 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				// Reject an open/wrong-topology rebuild. This is not an AAC-hide cooldown:
 				// the cell is not a closed periodic surface. Roll back remesh/surgery and
 				// rebuild the pre-iter symmetric mesh so the solve still sees a valid torus.
+				if (symSoftFail) {
+					std::cerr << "[sym] rebuild unusable (bnd=" << bnd << " chi=" << chi1
+							  << ") at iter " << iter << " — pause symmetry (plain remesh)\n";
+					mesh = preRebuild;
+					symPaused = true;
+					refreshInheritedLocks();
+					goto rebuildDone;
+				}
 				mesh = beforeRemesh;
 				symmetrizeMesh(mesh, sym);
 				refreshInheritedLocks();
@@ -934,16 +1260,20 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 						conv.stepHistory.clear();
 						continue;
 					}
-					std::cerr << "tailorADC abort: cannot restore closed symmetric cell at iter "
-							  << iter << "\n";
-					restoreBest();
-					break;
+					std::cerr << "tailorADC cannot restore closed symmetric cell at iter "
+							  << iter << " — revert to iteration start, skip\n";
+					mesh = iterSnapshot;
+					refreshInheritedLocks();
+					conv.objHistory.clear();
+					conv.stepHistory.clear();
+					continue;
 				}
 				std::cerr << "[tailorADC] restored pre-remesh/surgery cell after failed rebuild\n";
 				if (sym.enabled) {
 					lastGoodSymmetric = mesh;
 					haveLastGood = true;
 				}
+				rebuildDone:;
 			} else {
 				if (sym.enabled) {
 					lastGoodSymmetric = mesh;
@@ -957,6 +1287,30 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 					break;
 			}
 			} // else !assertStraddle
+		} else if (sym.enabled && symPaused && symSoftFail) {
+			// Retry the rebuild on a scratch copy; accept as soon as the relaxed cell
+			// closes under the mirror group again.
+			PeriodicTriMesh trial = mesh;
+			SymRebuildStats trialStats;
+			symmetrizeMesh(trial, sym, &trialStats, nullptr);
+			int bndT = 0;
+			for (auto eh : trial.edges())
+				if (trial.is_boundary(eh))
+					++bndT;
+			const int chiT = meshChi(trial);
+			const bool okT = trial.n_faces() > 0 && bndT == 0 && (chi0 == 0 || chiT == chi0);
+			std::cerr << "[sym] paused-rebuild try iter=" << iter << " nf=" << trial.n_faces()
+					  << " bnd=" << bndT << " chi=" << chiT
+					  << (okT ? " ACCEPT" : " keep-plain") << "\n";
+			if (okT) {
+				mesh = trial;
+				refreshInheritedLocks();
+				lastGoodSymmetric = mesh;
+				haveLastGood = true;
+				symPaused = false;
+			} else {
+				refreshInheritedLocks();
+			}
 		}
 
 		// [2.5] sanity check after surgery/remesh
@@ -965,9 +1319,19 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			int nfLimit = (iter == 0) ? -1 : opts.nfLimit;
 			auto err = meshSanityCheck("after remesh", nfLimit);
 			if (!err.empty()) {
-				std::cerr << "tailorADC abort: " << err << " at iter " << iter << "\n";
-				restoreBest();
-				break;
+				if (!sym.enabled) {
+					std::cerr << "tailorADC abort: " << err << " at iter " << iter << "\n";
+					restoreBest();
+					break;
+				}
+				std::cerr << "tailorADC sanity: " << err << " at iter " << iter
+						  << " — revert to iteration start, skip (pause symmetry)\n";
+				mesh = iterSnapshot;
+				symPaused = true;
+				refreshInheritedLocks();
+				conv.objHistory.clear();
+				conv.stepHistory.clear();
+				continue;
 			}
 		}
 
@@ -1030,6 +1394,16 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			if (restoreLastGoodSymmetric("adc-fail", iter) || haveBest) {
 				if (!haveLastGood && haveBest)
 					mesh = bestMesh;
+				conv.objHistory.clear();
+				conv.stepHistory.clear();
+				continue;
+			}
+			if (sym.enabled && symSoftFail) {
+				// No closed symmetric cell to fall back on: drop this iteration
+				// (surgery/remesh/step) and carry on from the iteration-start mesh.
+				std::cerr << "[tailorADC] adc-fail: revert to iteration start, skip\n";
+				mesh = iterSnapshot;
+				refreshInheritedLocks();
 				conv.objHistory.clear();
 				conv.stepHistory.clear();
 				continue;
@@ -1124,7 +1498,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		}
 
 		// [10.5] symmetry: aggregate the step onto the domain, expand it back
-		if (sym.enabled) {
+		if (sym.enabled && !symPaused) {
 			double maxNrmBefore = sym.maxTaggedStepNormal(stepVec);
 			projectSymmetricField(stepVec, sym);
 			double maxNrmAfter = sym.maxTaggedStepNormal(stepVec);
@@ -1211,11 +1585,11 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			// Plane-tagged verts must stay exactly on their mirrors/period/diagonals. project()
 			// zeros the step's normal component, but float set_point and any residual still
 			// let them drift; write the exact plane coordinates from the last rebuild tags.
-			if (sym.enabled)
+			if (sym.enabled && !symPaused)
 				constrainSymmetricPlanes(mesh, sym);
 			// Eighth: verts must not cross symmetry planes (unfolded step). Locked: other-axis
 			// pe/mi; free: any pe{0,L}/mi{c}. Refuse keeps old b — no snap onto the cut.
-			if (sym.enabled && remeshOpts.orthoSymMode == 0 &&
+			if (sym.enabled && !symPaused && remeshOpts.orthoSymMode == 0 &&
 				remeshOpts.inheritedSymLocks.size() == mesh.n_vertices()) {
 				const Eigen::Vector3d period = 2.0 * toEig(mesh.halfPeriod());
 				int nRefuse = 0, nRefuseFree = 0, nRefuseLocked = 0;
@@ -1245,7 +1619,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				std::cerr << "tailorADC: excessive Euclidean edge after displacement at iter "
 						  << iter << " — reject step\n";
 				mesh = beforeStep;
-				if (sym.enabled)
+				if (sym.enabled && !symPaused)
 					constrainSymmetricPlanes(mesh, sym);
 				conv.objHistory.clear();
 				conv.stepHistory.clear();

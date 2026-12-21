@@ -648,7 +648,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		// [1] surgery first. Excise singular / high-curvature patches; the remesh below
 		// repairs the cut mesh. When remesh is sparse, still allow surgery on remesh
 		// iterations (and other scheduled ones) via (iter > 0 || doRemesh).
-		if (opts.enableSurgery && iter >= opts.surgeryStartIter &&
+		if (sym.enabled && opts.enableSurgery && iter >= opts.surgeryStartIter &&
 			iter % opts.surgeryInterval == 0 && (iter > 0 || doRemesh)) {
 			PeriodicTriMesh beforeSurgery = mesh;
 			if (mesh.surgery(opts.surgeryOpts)) {
@@ -806,6 +806,48 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			}
 			if (!checkComponents("remesh", iter))
 				break;
+		}
+
+		// Keep the pre-symmetry operation order for ordinary periodic optimization.
+		// Surgery is applied after remeshing here, so its cut topology is never fed
+		// into a remesh in the same iteration. The symmetry path keeps surgery first
+		// because the orbit rebuild needs remesh to heal the surgery scars.
+		if (!sym.enabled && opts.enableSurgery && iter >= opts.surgeryStartIter &&
+			iter % opts.surgeryInterval == 0 && (iter > 0 || doRemesh)) {
+			PeriodicTriMesh beforeSurgery = mesh;
+			if (mesh.surgery(opts.surgeryOpts)) {
+				mesh.garbage_collection();
+				mesh.removeNonPeriodicIslands();
+				int removed = mesh.keepLargestComponent();
+				if (removed > 0)
+					std::cout << "surgery: removed " << removed << " residual component(s)\n";
+				std::cout << "surgery performed at iter " << iter << " nv=" << mesh.n_vertices()
+						  << " nf=" << mesh.n_faces() << " χ="
+						  << (static_cast<int>(mesh.n_vertices()) -
+							  static_cast<int>(mesh.n_edges()) +
+							  static_cast<int>(mesh.n_faces()))
+						  << " g="
+						  << ((2.0 - (static_cast<int>(mesh.n_vertices()) -
+									  static_cast<int>(mesh.n_edges()) +
+									  static_cast<int>(mesh.n_faces()))) /
+							  2.0)
+						  << "\n";
+				if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
+						mesh, beforeSurgery, "surgery_iter" + std::to_string(iter), dumpDir, maxFrac)) {
+					std::cerr << "tailorADC abort: excessive Euclidean edge after surgery at iter "
+							  << iter << "\n";
+					restoreBest();
+					break;
+				}
+				if (!opts.outputDir.empty()) {
+					if (opts.logSurgery)
+						beforeSurgery.saveUnitCell(opts.outputDir + "/befsur_" +
+												   std::to_string(iter) + ".obj");
+					mesh.saveUnitCell(opts.outputDir + "/aftsur_" + std::to_string(iter) + ".obj");
+				}
+				conv.objHistory.clear();
+				conv.stepHistory.clear();
+			}
 		}
 
 		after_remesh:

@@ -1084,9 +1084,9 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 				}
 				if (!shouldCollapse(mesh, he, mid))
 					continue;
-				// Extra link guard: if vFrom and vTo already share ≥2 neighbours, collapse
-				// would duplicate a face (OpenMesh is_collapse_ok can miss this after
-				// mirror-plane projection piles verts onto the same feature).
+				// Link guard: a regular interior edge has exactly two common neighbours,
+				// one opposite vertex in each incident triangle. Only more than two
+				// indicates an extra shared link that would create duplicate faces.
 				{
 					std::set<int> nFrom, nTo;
 					for (auto voh = mesh.cvoh_iter(vFrom); voh.is_valid(); ++voh)
@@ -1097,7 +1097,7 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 					for (int id : nFrom)
 						if (nTo.count(id))
 							++common;
-					if (common >= 2)
+					if (common > 2)
 						continue;
 				}
 				mesh.collapse(he);
@@ -1497,6 +1497,98 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 		const double h = (opts.targetLength > 0.0) ? opts.targetLength : 0.05;
 		const double minFace = std::max(1e-12, 1e-4 * h * h);
 		const double minComp = std::max(1e-10, 1e-3 * h * h);
+		// First try to remove tiny triangles by a legal edge collapse. Deleting a
+		// face from a closed sheet creates a hole by definition. A collapse keeps
+		// the local disk intact when OpenMesh accepts the link and foldover checks.
+		// Work one edge at a time because garbage_collection invalidates handles.
+		int collapsedSmall = 0;
+		for (int pass = 0; !lockPlanes && pass < 128; ++pass) {
+			FH smallFace;
+			for (auto fh : mesh.faces()) {
+				if (periodFaceArea(mesh, fh) < minFace) {
+					smallFace = fh;
+					break;
+				}
+			}
+			if (!smallFace.is_valid())
+				break;
+			PeriodicTriMesh beforeCollapse = mesh;
+			std::vector<std::pair<double, HH>> candidates;
+			for (auto h_it = mesh.cfh_iter(smallFace); h_it.is_valid(); ++h_it) {
+				const double len = periodEdgeLength(mesh, mesh.edge_handle(*h_it));
+				candidates.push_back({len, *h_it});
+			}
+			std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+				return a.first < b.first;
+			});
+			bool collapsed = false;
+			int nBoundaryReject = 0, nLinkReject = 0, nFoldReject = 0, nLegal = 0;
+			for (const auto& candidate : candidates) {
+				HH edgeHe = candidate.second;
+				for (int dir = 0; dir < 2 && !collapsed; ++dir) {
+				HH he = dir == 0 ? edgeHe : mesh.opposite_halfedge_handle(edgeHe);
+				if (!he.is_valid())
+					continue;
+				if (mesh.is_boundary(he)) {
+					++nBoundaryReject;
+					continue;
+				}
+				if (!mesh.is_collapse_ok(he)) {
+					++nLinkReject;
+					continue;
+				}
+				VH vTo = mesh.to_vertex_handle(he);
+				VH vFrom = mesh.from_vertex_handle(he);
+				Vec3d mid = periodMidpoint(mesh, he);
+				if (!shouldCollapse(mesh, he, mid)) {
+					++nFoldReject;
+					continue;
+				}
+				// Guard against the duplicate-link case that can pass OpenMesh's
+				// collapse test after periodic vertices have been welded.
+				std::set<int> fromNbrs, toNbrs;
+				for (auto voh = mesh.cvoh_iter(vFrom); voh.is_valid(); ++voh)
+					fromNbrs.insert(mesh.to_vertex_handle(*voh).idx());
+				for (auto voh = mesh.cvoh_iter(vTo); voh.is_valid(); ++voh)
+					toNbrs.insert(mesh.to_vertex_handle(*voh).idx());
+				int common = 0;
+				for (int id : fromNbrs)
+					if (toNbrs.count(id))
+						++common;
+				if (common > 2) {
+					++nLinkReject;
+					continue;
+				}
+				++nLegal;
+				mesh.collapse(he);
+				mesh.set_point(vTo, mid);
+				mesh.garbage_collection();
+				int bnd = 0;
+				for (auto eh : mesh.edges())
+					if (mesh.is_boundary(eh))
+						++bnd;
+				if (bnd != 0 || mesh.n_faces() == 0) {
+					mesh = beforeCollapse;
+					continue;
+				}
+				++collapsedSmall;
+				collapsed = true;
+				}
+			}
+			if (!collapsed) {
+				if (std::getenv("XTPMS_TRACE_TINY_COLLAPSE"))
+					std::cerr << "[remesh] tiny-face collapse blocked f=" << smallFace.idx()
+							  << " area=" << periodFaceArea(mesh, smallFace)
+							  << " candidates=" << candidates.size() << " legal=" << nLegal
+							  << " boundary=" << nBoundaryReject << " link=" << nLinkReject
+							  << " fold=" << nFoldReject << "\n";
+				break;
+			}
+		}
+		if (collapsedSmall > 0)
+			std::cerr << "[remesh] collapsed " << collapsedSmall
+					  << " tiny face edge(s) before final scrub\n";
+
 		PeriodicTriMesh beforeFinalScrub = mesh;
 		int boundaryBefore = 0;
 		for (auto eh : mesh.edges())

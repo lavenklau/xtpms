@@ -621,7 +621,9 @@ int cmdOptimize(xtpms::PeriodicTriMesh& mesh,
 				double convergeTol,
 				bool noSplit,
 				int logMeanCurvatureInterval,
-				bool logSurgery) {
+				bool logSurgery,
+				bool symmetryOrtho,
+				xtpms::OrthoSymmetryMode symmetryMode = xtpms::OrthoSymmetryMode::Eighth) {
 	std::cout << "Seed: nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces() << "\n";
 	std::cout << "Output dir: " << outputDir << "\n";
 
@@ -665,6 +667,8 @@ int cmdOptimize(xtpms::PeriodicTriMesh& mesh,
 	opts.saveInterval = 1;
 	opts.logMeanCurvatureInterval = logMeanCurvatureInterval;
 	opts.logSurgery = logSurgery;
+	opts.symmetryOrtho = symmetryOrtho;
+	opts.symmetryMode = symmetryMode;
 	opts.customObjective = [&exprObj](const Eigen::Matrix3d& kA) {
 		exprObj.setKA(kA);
 		xtpms::ADCObjective obj;
@@ -1060,6 +1064,7 @@ int main(int argc, char** argv) {
 	int o_iter = 100;
 	double o_step = 10.0, o_mcf = 0.1, o_prec = 1.0;
 	bool o_nosurg = false, o_nosplit = false, o_logSurgery = false;
+	std::string o_sym = "none";
 	int o_surgStart = 0, o_surgInt = 4, o_nfLimit = 100000, o_logH = 0;
 	double o_surgTol = 25.0, o_ctol = 1e-4, o_aeps = 1.0, o_rscale = 1.0;
 	int o_seedRes = 20, o_seedKmax = 2;
@@ -1108,6 +1113,9 @@ int main(int argc, char** argv) {
 			->default_val(0);
 		cmd->add_flag(
 			"--log-surgery", o_logSurgery, "Dump before-surgery mesh (befsur_*.obj) to output-dir");
+		cmd->add_option("--symmetry", o_sym,
+						"Fundamental domain: none|ortho|1/8|cubic|oh|1/48")
+				->default_val("none");
 	}
 	// Random-seed controls (used when generate omits -i)
 	cmdG->add_option("-r,--resolution", o_seedRes, "MC resolution for random seed")
@@ -1204,7 +1212,12 @@ int main(int argc, char** argv) {
 						   o_ctol,
 						   o_nosplit,
 						   o_logH,
-						   o_logSurgery);
+						   o_logSurgery,
+						   o_sym == "ortho" || o_sym == "1/8" || o_sym == "cubic" ||
+							   o_sym == "oh" || o_sym == "1/48",
+						   (o_sym == "cubic" || o_sym == "oh" || o_sym == "1/48")
+							   ? xtpms::OrthoSymmetryMode::Cubic48
+							   : xtpms::OrthoSymmetryMode::Eighth);
 	}
 	if (cmdS->parsed())
 		return cmdSample(

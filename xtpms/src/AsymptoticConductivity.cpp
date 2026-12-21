@@ -677,10 +677,12 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 																   dumpDir,
 																   maxFrac)) {
 					if (!sym.enabled) {
-						std::cerr << "tailorADC abort: excessive Euclidean edge after surgery at iter "
-								  << iter << "\n";
-						restoreBest();
-						break;
+						std::cerr << "tailorADC: excessive Euclidean edge after surgery at iter "
+								  << iter << " — discard surgery and continue from pre-surgery cell\n";
+						mesh = beforeSurgery;
+						conv.objHistory.clear();
+						conv.stepHistory.clear();
+						goto surgery_done;
 					}
 					std::cerr << "tailorADC: excessive Euclidean edge after surgery at iter "
 							  << iter << " — drop surgery, keep cell\n";
@@ -700,6 +702,7 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				logDrift("after_surgery", iter);
 			}
 		}
+		surgery_done:
 
 		// [1.5] remesh after surgery so remesh can heal surgery scars before rebuild.
 		PeriodicTriMesh beforeRemesh = mesh;
@@ -734,10 +737,10 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			std::vector<SymPlaneLock> remeshLocks;
 			if (!delaunayRemesh(mesh, remeshOptsIter, &remeshLocks)) {
 				if (!sym.enabled) {
-					std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
-							  << iter << "\n";
-					restoreBest();
-					break;
+					std::cerr << "tailorADC: remesh failed validation at iter " << iter
+							  << " — discard surgery/remesh result and continue from iteration start\n";
+					mesh = iterSnapshot;
+					goto after_remesh;
 				}
 				std::cerr << "tailorADC abort: remesh produced excessive Euclidean edge at iter "
 						  << iter << "\n";
@@ -752,9 +755,10 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			}
 			if (mesh.n_faces() == 0) {
 				if (!sym.enabled) {
-					std::cerr << "tailorADC abort: remesh emptied the mesh at iter " << iter << "\n";
-					restoreBest();
-					break;
+					std::cerr << "tailorADC: remesh emptied the mesh at iter " << iter
+							  << " — discard surgery/remesh result and continue from iteration start\n";
+					mesh = iterSnapshot;
+					goto after_remesh;
 				}
 				std::cerr << "[sym] remesh emptied the mesh at iter " << iter
 						  << " — keep the pre-remesh cell and continue\n";
@@ -775,10 +779,10 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 				if (!PeriodicTriMesh::validateEuclideanEdgesOrDump(
 						mesh, beforeMerge, "merge_iter" + std::to_string(iter), dumpDir, maxFrac)) {
 					if (!sym.enabled) {
-							std::cerr << "tailorADC abort: excessive Euclidean edge after merge at iter "
-								  << iter << "\n";
-							restoreBest();
-							break;
+						std::cerr << "tailorADC: excessive Euclidean edge after merge at iter "
+								  << iter << " — discard surgery/remesh result and continue from iteration start\n";
+						mesh = iterSnapshot;
+						goto after_remesh;
 						}
 					std::cerr << "tailorADC abort: excessive Euclidean edge after merge at iter "
 							  << iter << "\n";
@@ -813,15 +817,33 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		// reason to end the run: fall back to the pre-remesh cell and go on.
 		if (mesh.n_faces() == 0) {
 			if (!sym.enabled) {
-				std::cerr << "tailorADC abort: mesh empty after remesh at iter " << iter << "\n";
-				restoreBest();
-				break;
-			}
-			std::cerr << "[sym] mesh empty after remesh at iter " << iter
-					  << " — keep the pre-remesh cell\n";
-			mesh = beforeRemesh;
-			if (mesh.n_faces() == 0)
+				std::cerr << "tailorADC: mesh empty after remesh at iter " << iter
+						  << " — restore iteration-start cell\n";
 				mesh = iterSnapshot;
+			} else {
+				std::cerr << "[sym] mesh empty after remesh at iter " << iter
+						  << " — keep the pre-remesh cell\n";
+				mesh = beforeRemesh;
+				if (mesh.n_faces() == 0)
+					mesh = iterSnapshot;
+			}
+		}
+		// Surgery and remeshing may temporarily open the fundamental cell. FEM and
+		// the ADC sensitivity assembly require the periodic quotient to be closed.
+		// If seam merging did not close it, discard this iteration's topology edits
+		// and continue the optimizer step from the known closed iteration snapshot.
+		if (!sym.enabled) {
+			int bnd = 0;
+			for (auto eh : mesh.edges())
+				if (mesh.is_boundary(eh))
+					++bnd;
+			if (bnd > 0) {
+				std::cerr << "tailorADC: remesh left " << bnd << " boundary edges at iter "
+						  << iter << " — discard surgery/remesh result and continue from iteration start\n";
+				mesh = iterSnapshot;
+				conv.objHistory.clear();
+				conv.stepHistory.clear();
+			}
 		}
 		// [2.4] symmetry: rebuild as check + orbit weld; report pre/post drift.
 		if (sym.enabled && !symPaused) {
@@ -1320,9 +1342,12 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			auto err = meshSanityCheck("after remesh", nfLimit);
 			if (!err.empty()) {
 				if (!sym.enabled) {
-					std::cerr << "tailorADC abort: " << err << " at iter " << iter << "\n";
-					restoreBest();
-					break;
+					std::cerr << "tailorADC: " << err << " at iter " << iter
+							  << " — restore iteration-start cell and skip this iteration\n";
+					mesh = iterSnapshot;
+					conv.objHistory.clear();
+					conv.stepHistory.clear();
+					continue;
 				}
 				std::cerr << "tailorADC sanity: " << err << " at iter " << iter
 						  << " — revert to iteration start, skip (pause symmetry)\n";
@@ -1547,13 +1572,13 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 		}
 
 		// [11] Backtracking line search: try step sizes, solve ADC, check if objective improves
+		PeriodicTriMesh beforeStep = mesh;
 		{
 			// Save current vertex positions
 			std::vector<Vec3d> savedPos(static_cast<std::size_t>(nv));
 			for (auto v_it = mesh.vertices_begin(); v_it != mesh.vertices_end(); ++v_it)
 				savedPos[static_cast<std::size_t>((*v_it).idx())] = mesh.point(*v_it);
 
-			PeriodicTriMesh beforeStep = mesh;
 			for (int ls = 0; ls < 15; ++ls) {
 				// Trial displacement
 				for (auto v_it = mesh.vertices_begin(); v_it != mesh.vertices_end(); ++v_it) {
@@ -1637,6 +1662,14 @@ void tailorADC(PeriodicTriMesh& mesh, const TailorADCOptions& opts) {
 			int nfLim = (iter == 0) ? -1 : opts.nfLimit;
 			auto err = meshSanityCheck("after displacement", nfLim);
 			if (!err.empty()) {
+				if (!sym.enabled) {
+					std::cerr << "tailorADC: " << err << " at iter " << iter
+							  << " — reject displacement and restore pre-step cell\n";
+					mesh = beforeStep;
+					conv.objHistory.clear();
+					conv.stepHistory.clear();
+					continue;
+				}
 				std::cerr << "tailorADC abort: " << err << " at iter " << iter << "\n";
 				restoreBest();
 				break;

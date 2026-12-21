@@ -907,6 +907,17 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 			edge2faces[ek].push_back({fi, ei});
 		}
 	}
+	const bool traceWeldFailures = (std::getenv("XTPMS_TRACE_PERIODIC_WELD") != nullptr);
+	if (traceWeldFailures) {
+		std::size_t openEdges = 0, overfullEdges = 0;
+		for (const auto& [ek, flist] : edge2faces) {
+			(void)ek;
+			openEdges += flist.size() == 1;
+			overfullEdges += flist.size() > 2;
+		}
+		std::cerr << "[periodic-weld] quotient nv=" << nNewV << " nf=" << nNewF
+				  << " openEdges=" << openEdges << " overfullEdges=" << overfullEdges << "\n";
+	}
 
 	// Build face-face adjacency (FF)
 	std::vector<std::array<int, 3>> FF(static_cast<std::size_t>(nNewF), {-1, -1, -1});
@@ -1065,7 +1076,8 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 											  static_cast<DefaultTriMesh::Scalar>(pt[1]),
 											  static_cast<DefaultTriMesh::Scalar>(pt[2]))));
 	}
-	for (const auto& f : newFaces) {
+	for (std::size_t faceIndex = 0; faceIndex < newFaces.size(); ++faceIndex) {
+		const auto& f = newFaces[faceIndex];
 		VertexHandle v0 = newVH[static_cast<std::size_t>(f[0])];
 		VertexHandle v1 = newVH[static_cast<std::size_t>(f[1])];
 		VertexHandle v2 = newVH[static_cast<std::size_t>(f[2])];
@@ -1073,6 +1085,30 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 		if (!fh.is_valid())
 			fh = mesh.add_face(v0, v2, v1);
 		if (!fh.is_valid()) {
+			if (traceWeldFailures) {
+				std::cerr << "[periodic-weld] add_face rejected f=" << faceIndex << " verts="
+						  << f[0] << "," << f[1] << "," << f[2] << " xyz=";
+				for (int k = 0; k < 3; ++k) {
+					const auto& p = uniqueVerts[static_cast<std::size_t>(f[static_cast<std::size_t>(k)])];
+					std::cerr << (k ? ";" : "") << p[0] << "," << p[1] << "," << p[2]
+							  << " val=" << mesh.valence(newVH[static_cast<std::size_t>(f[static_cast<std::size_t>(k)])]);
+				}
+				std::cerr << " edges=";
+				for (int k = 0; k < 3; ++k) {
+					const int a = f[static_cast<std::size_t>(k)];
+					const int b = f[static_cast<std::size_t>((k + 1) % 3)];
+					const EdgeKey ek{std::min(a, b), std::max(a, b)};
+					auto it = edge2faces.find(ek);
+					std::cerr << (k ? ";" : "") << a << "-" << b << " incid="
+							  << (it == edge2faces.end() ? 0 : it->second.size());
+					if (it != edge2faces.end()) {
+						std::cerr << " faces=";
+						for (const auto& owner : it->second)
+							std::cerr << owner.first << "/" << owner.second << ",";
+					}
+				}
+				std::cerr << "\n";
+			}
 			// Gyroid nodes after L→0 weld: try disk-splitting the highest-valence
 			// corner so the new face can share the other two vertices (and their
 			// boundary edges) with the existing sheet.
@@ -1089,7 +1125,10 @@ static void weldAndRebuildMesh(PeriodicTriMesh& mesh,
 			nv[best] = mesh.add_vertex(mesh.point(nv[best]));
 			fh = mesh.add_face(nv[0], nv[1], nv[2]);
 			if (!fh.is_valid())
-				mesh.add_face(nv[0], nv[2], nv[1]);
+				fh = mesh.add_face(nv[0], nv[2], nv[1]);
+			if (traceWeldFailures && !fh.is_valid())
+				std::cerr << "[periodic-weld] split-corner retry failed f=" << faceIndex
+						  << " cloneVertex=" << best << " cloneValence=" << bestVal << "\n";
 		}
 	}
 	mesh.garbage_collection();

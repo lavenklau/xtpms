@@ -500,7 +500,10 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 	auto dumpDegStage = [&](const std::string& tag) {
 		if (!dumpDeg)
 			return;
-		int nSmall = 0;
+		int nSmall = 0, nBoundaryEdges = 0;
+		for (auto eh : mesh.edges())
+			if (mesh.is_boundary(eh))
+				++nBoundaryEdges;
 		struct Hit {
 			int fi;
 			double area;
@@ -569,7 +572,8 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 		std::ofstream os(dumpDegDir + "/deg_stages.txt", std::ios::app);
 		os << std::setprecision(10);
 		os << "\n## stage=" << tag << " nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces()
-		   << " below=" << nSmall << " thresh=" << dumpDegMin << "\n";
+		   << " bnd=" << nBoundaryEdges << " below=" << nSmall << " thresh=" << dumpDegMin
+		   << "\n";
 		for (const auto& h : hits) {
 			os << "  f" << h.fi << " area=" << h.area << " cent=(" << h.cent[0] << ","
 			   << h.cent[1] << "," << h.cent[2] << ") tags=" << h.tags << " lens=("
@@ -1493,10 +1497,25 @@ bool delaunayRemesh(PeriodicTriMesh& mesh, const RemeshOptions& opts, std::vecto
 		const double h = (opts.targetLength > 0.0) ? opts.targetLength : 0.05;
 		const double minFace = std::max(1e-12, 1e-4 * h * h);
 		const double minComp = std::max(1e-10, 1e-3 * h * h);
+		PeriodicTriMesh beforeFinalScrub = mesh;
+		int boundaryBefore = 0;
+		for (auto eh : mesh.edges())
+			if (mesh.is_boundary(eh))
+				++boundaryBefore;
 		dumpDegStage("before_final_scrub");
 		mesh.removeDuplicateFaces();
 		mesh.removeDegenerateFaces(minFace);
 		mesh.removeTinyAreaComponents(minComp);
+		int boundaryAfter = 0;
+		for (auto eh : mesh.edges())
+			if (mesh.is_boundary(eh))
+				++boundaryAfter;
+		if (boundaryAfter > boundaryBefore) {
+			std::cerr << "[remesh] final scrub would open the periodic cell (bnd " << boundaryBefore
+					  << " -> " << boundaryAfter
+					  << "); restoring pre-scrub mesh and retaining small faces\n";
+			mesh = beforeFinalScrub;
+		}
 		dumpDegStage("after_final_scrub");
 		const int nc = mesh.countFaceComponents();
 		if (nc > 1)

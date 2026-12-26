@@ -1159,6 +1159,36 @@ int main(int argc, char** argv) {
 			"--theta", cj_theta, "Bonnet rotation angle (degrees, default 90=pure conjugate)")
 		->default_val(90.0);
 
+	// ── mcfvol: area-minimising flow with an enclosed-volume constraint ──
+	auto* cmdM = app.add_subcommand(
+		"mcfvol", "Mean-curvature flow with an enclosed-volume constraint (no ADC)");
+	std::string mv_in, mv_dir;
+	int mv_iter = 1500, mv_save = 100, mv_remesh = 1, mv_nfLimit = 500000;
+	double mv_step = 0.25, mv_mcf = 1.0, mv_vrelax = 0.0;
+	double mv_target = std::numeric_limits<double>::quiet_NaN();
+	bool mv_nosurg = true;
+	cmdM->add_option("-i,--input", mv_in, "Input mesh (OBJ, STL, PLY, OFF)")->required();
+	cmdM->add_option("-o,--output", mv_dir, "Output directory")->required();
+	cmdM->add_option("--half-period", hpStr, "Half-period x,y,z (orthogonal cell)");
+	cmdM->add_option(
+		"--lattice", latticeStr, "Period vectors ax,ay,az,bx,by,bz,cx,cy,cz (parallelepiped cell)");
+	cmdM->add_option("--max-iter", mv_iter, "Iterations")->default_val(1500);
+	cmdM->add_option("--max-step", mv_step, "Step size")->default_val(0.25);
+	cmdM->add_option("--mcf-weight", mv_mcf, "MCF weight (step direction magnitude)")
+		->default_val(1.0);
+	cmdM->add_option("--volume-relax", mv_vrelax,
+			"Proportional volume-drift feedback (0 = pure projection: s1 + lam s0 = 0)")
+		->default_val(0.0);
+	cmdM->add_option("--volume-target", mv_target,
+			"Target enclosed volume (default: keep the volume of the input)")
+		->default_val(std::numeric_limits<double>::quiet_NaN());
+	cmdM->add_option("--remesh-interval", mv_remesh, "Remesh every N iterations")
+		->default_val(1);
+	cmdM->add_option("--save-interval", mv_save, "Save every N iterations")->default_val(100);
+	cmdM->add_option("--nf-limit", mv_nfLimit, "Abort above this face count")
+		->default_val(500000);
+	cmdM->add_flag("--no-surgery", mv_nosurg, "Disable surgery")->default_val(true);
+
 	CLI11_PARSE(app, argc, argv);
 
 	if (cmdP->parsed())
@@ -1218,6 +1248,30 @@ int main(int argc, char** argv) {
 						   (o_sym == "cubic" || o_sym == "oh" || o_sym == "1/48")
 							   ? xtpms::OrthoSymmetryMode::Cubic48
 							   : xtpms::OrthoSymmetryMode::Eighth);
+	}
+	if (cmdM->parsed()) {
+		xtpms::PeriodicTriMesh mesh;
+		if (!loadPeriodicMesh(mesh, mv_in, hpStr, latticeStr))
+			return 1;
+		std::error_code ec;
+		std::filesystem::create_directories(mv_dir, ec);
+		xtpms::McfVolumeOptions o;
+		o.maxIter = mv_iter;
+		o.maxStep = mv_step;
+		o.mcfWeight = mv_mcf;
+		o.volumeRelax = mv_vrelax;
+		o.volumeTarget = mv_target;
+		o.remeshInterval = mv_remesh;
+		o.enableSurgery = !mv_nosurg;
+		o.nfLimit = mv_nfLimit;
+		o.outputDir = mv_dir;
+		o.saveInterval = mv_save;
+		o.remeshOpts.failureDumpDir = mv_dir;
+		std::cout << "mcfvol: nv=" << mesh.n_vertices() << " nf=" << mesh.n_faces()
+				  << " maxIter=" << mv_iter << " maxStep=" << mv_step
+				  << " mcfWeight=" << mv_mcf << " volumeRelax=" << mv_vrelax << "\n";
+		xtpms::runMcfVolumeTPMS(mesh, o);
+		return 0;
 	}
 	if (cmdS->parsed())
 		return cmdSample(

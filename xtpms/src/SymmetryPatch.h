@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <set>
@@ -596,6 +597,10 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	std::vector<Eigen::Vector3d> oct;
 	std::vector<std::array<bool, 3>> onMirror;
 	std::vector<std::array<bool, 3>> onPeriodic;
+	// Subset of onPeriodic: vertices that lie on an actual open boundary edge
+	// of the cut fundamental patch. A periodic-plane interior vertex is not a
+	// seam copy and must retain its own geometric degree of freedom.
+	std::vector<std::array<bool, 3>> onPeriodicBoundary;
 	// After splitUnitCell, OpenMesh vertex idx() can exceed n_vertices().
 	int maxVIdx = 0;
 	for (auto vh : mesh.vertices())
@@ -651,7 +656,25 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	std::vector<OctOrigin> octOrigin;
 	int clipFaceCounter = 0;
 
+	// A domain vertex cannot be on q=0 and q=+/-half on the same axis. The
+	// clipping caches can revisit a vertex through two boundary paths, so resolve
+	// an impossible mi+pe combination from the coordinate that was constructed.
+	auto resolveAxisFlagConflict = [&](Eigen::Vector3d &q, std::array<bool, 3> &mi,
+									   std::array<bool, 3> &pe) {
+		for (int a = 0; a < 3; ++a) {
+			if (!mi[static_cast<std::size_t>(a)] || !pe[static_cast<std::size_t>(a)])
+				continue;
+			const double dMirror = std::abs(q[a]);
+			const double dPeriodic = std::abs(std::abs(q[a]) - half[a]);
+			if (dPeriodic <= dMirror)
+				mi[static_cast<std::size_t>(a)] = false;
+			else
+				pe[static_cast<std::size_t>(a)] = false;
+		}
+	};
+
 	auto forceFlags = [&](Eigen::Vector3d &q, std::array<bool, 3> &mi, std::array<bool, 3> &pe) {
+		resolveAxisFlagConflict(q, mi, pe);
 		for (int a = 0; a < 3; ++a) {
 			if (mi[static_cast<std::size_t>(a)])
 				q[a] = 0.0; // on mirror plane world=c
@@ -672,6 +695,9 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				onPeriodic[static_cast<std::size_t>(id)][static_cast<std::size_t>(a)] ||
 				pe[static_cast<std::size_t>(a)];
 		}
+		resolveAxisFlagConflict(oct[static_cast<std::size_t>(id)],
+								onMirror[static_cast<std::size_t>(id)],
+								onPeriodic[static_cast<std::size_t>(id)]);
 		forceFlags(oct[static_cast<std::size_t>(id)], onMirror[static_cast<std::size_t>(id)],
 				   onPeriodic[static_cast<std::size_t>(id)]);
 	};
@@ -1155,62 +1181,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					  const Eigen::Vector3d &c0) {
 		return 0.5 * (b - a).cross(c0 - a).norm();
 	};
-	// ---- Clamp the patch boundary exactly onto the clip planes ----------------
-	// Clipping is done with a tolerance, so a boundary vertex can end up a few ulps
-	// off x=c / y=c / z=c or off a period face. The orbit then maps it to a slightly
-	// different point, the seam never welds, and the rebuilt cell keeps bnd>0 holes
-	// even though the geometry looks closed. Snap every boundary vertex of the patch
-	// onto its nearest clip plane and stamp the matching mi/pe flag so the stabiliser
-	// folds its images onto one another.
-	{
-		const auto hpC = mesh.halfPeriod();
-		const std::array<double, 3> cPl{{hpC[0], hpC[1], hpC[2]}};
-		const std::array<double, 3> pPl{{2.0 * hpC[0], 2.0 * hpC[1], 2.0 * hpC[2]}};
-		const double clampEps = 1e-6;
-		std::map<std::pair<int, int>, int> edgeUse;
-		for (const auto &f : octFaces) {
-			for (int k = 0; k < 3; ++k) {
-				int a = f[static_cast<std::size_t>(k)];
-				int b = f[static_cast<std::size_t>((k + 1) % 3)];
-				if (a > b)
-					std::swap(a, b);
-				++edgeUse[{a, b}];
-			}
-		}
-		std::vector<char> onBnd(oct.size(), 0);
-		for (const auto &kv : edgeUse) {
-			if (kv.second != 1)
-				continue;
-			onBnd[static_cast<std::size_t>(kv.first.first)] = 1;
-			onBnd[static_cast<std::size_t>(kv.first.second)] = 1;
-		}
-		int clampedVerts = 0;
-		for (std::size_t i = 0; i < oct.size(); ++i) {
-			if (!onBnd[i])
-				continue;
-			bool moved = false;
-			for (int a = 0; a < 3; ++a) {
-				const double q = oct[i][a];
-				const double dc = std::abs(q - cPl[static_cast<std::size_t>(a)]);
-				const double dp = std::abs(q - pPl[static_cast<std::size_t>(a)]);
-				if (dc <= clampEps && dc <= dp) {
-					oct[i][a] = cPl[static_cast<std::size_t>(a)];
-					onMirror[i][static_cast<std::size_t>(a)] = true;
-					moved = true;
-				} else if (dp <= clampEps) {
-					oct[i][a] = pPl[static_cast<std::size_t>(a)];
-					onPeriodic[i][static_cast<std::size_t>(a)] = true;
-					moved = true;
-				}
-			}
-			if (moved)
-				++clampedVerts;
-		}
-		if (clampedVerts > 0)
-			std::cerr << "[sym] clamped " << clampedVerts
-					  << " boundary verts exactly onto the clip planes\n";
-	}
-
 	// Drop near-zero domain faces before stats/orbit. Snapping onto mirror edges can
 	// collapse a triangle onto the intersection line; orbiting that scrap creates
 	// disconnected ribbons (χ=+2 islands) while total χ stays unchanged.
@@ -1218,30 +1188,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		std::vector<std::array<int, 3>> kept;
 		kept.reserve(octFaces.size());
 		int degenerateSkipped = 0;
-		int planarSkipped = 0;
-		// A face lying entirely IN a clip plane (x=c, or a period face at 0/L) is a
-		// zero-thickness flap. The clip emits it, the orbit then emits its mirror /
-		// period image as a *separate* triangle on duplicated vertices: the copies
-		// share no edge, so the rebuild ends up open (bnd=24, chi +8 for one flap on
-		// x=c at |G|=8). Drop such faces instead of orbiting them.
-		const auto hpV = mesh.halfPeriod();
-		const std::array<double, 3> cc{{hpV[0], hpV[1], hpV[2]}};
-		const std::array<double, 3> per{{2.0 * hpV[0], 2.0 * hpV[1], 2.0 * hpV[2]}};
-		const double planeEps = 1e-6;
-		auto faceInPlane = [&](const std::array<int, 3> &f) -> bool {
-			for (int a = 0; a < 3; ++a) {
-				bool onC = true, onP = true;
-				for (int k = 0; k < 3; ++k) {
-					const double q = oct[static_cast<std::size_t>(f[static_cast<std::size_t>(k)])][a];
-					onC = onC && std::abs(q - cc[static_cast<std::size_t>(a)]) <= planeEps;
-					onP = onP && (std::abs(q) <= planeEps ||
-								  std::abs(q - per[static_cast<std::size_t>(a)]) <= planeEps);
-				}
-				if (onC || onP)
-					return true;
-			}
-			return false;
-		};
 		for (const auto &f : octFaces) {
 			const double a = triArea(oct[static_cast<std::size_t>(f[0])],
 									 oct[static_cast<std::size_t>(f[1])],
@@ -1250,20 +1196,52 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				++degenerateSkipped;
 				continue;
 			}
-			if (faceInPlane(f) && std::getenv("XTPMS_KEEP_FLAPS") == nullptr) {
-				++planarSkipped;
-				continue;
-			}
 			kept.push_back(f);
 		}
 		if (degenerateSkipped > 0)
 			std::cerr << "[sym] skipped " << degenerateSkipped
 					  << " near-zero-area domain faces before orbit\n";
-		if (planarSkipped > 0)
-			std::cerr << "[sym] skipped " << planarSkipped
-					  << " in-plane (flap) domain faces before orbit\n";
 		octFaces.swap(kept);
 	}
+	// Coordinate membership on 0/L is insufficient to decide a periodic weld.
+	// Mark only vertices incident to an open patch edge lying in that period
+	// plane. Interior edges on the plane may be tangential contacts and must not
+	// be collapsed into the same vertex orbit.
+	onPeriodicBoundary.assign(oct.size(), std::array<bool, 3>{{false, false, false}});
+	{
+		std::map<std::pair<int, int>, int> edgeCount;
+		for (const auto &f : octFaces)
+			for (int e = 0; e < 3; ++e) {
+				int a = f[static_cast<std::size_t>(e)];
+				int b = f[static_cast<std::size_t>((e + 1) % 3)];
+				if (a > b)
+					std::swap(a, b);
+				++edgeCount[{a, b}];
+			}
+		for (const auto &kv : edgeCount) {
+			if (kv.second != 1)
+				continue;
+			const int a = kv.first.first, b = kv.first.second;
+			for (int axis = 0; axis < 3; ++axis) {
+				if (!onPeriodic[static_cast<std::size_t>(a)][static_cast<std::size_t>(axis)] ||
+					!onPeriodic[static_cast<std::size_t>(b)][static_cast<std::size_t>(axis)])
+					continue;
+				onPeriodicBoundary[static_cast<std::size_t>(a)][static_cast<std::size_t>(axis)] = true;
+				onPeriodicBoundary[static_cast<std::size_t>(b)][static_cast<std::size_t>(axis)] = true;
+			}
+		}
+	}
+	int nPeriodicBoundaryVerts = 0;
+	for (const auto &flags : onPeriodicBoundary)
+		if (flags[0] || flags[1] || flags[2])
+			++nPeriodicBoundaryVerts;
+	std::cerr << "[sym] periodic cut-boundary verts=" << nPeriodicBoundaryVerts
+			  << " / plane-tagged=" << oct.size() - nPeriodicBoundaryVerts << " internal-or-contact\n";
+	// From this point on, a period flag means an actual cut-boundary copy.
+	// Plane contact/interior vertices remain ordinary geometric DOFs and may
+	// move away from 0/L during optimization.
+	onPeriodic = onPeriodicBoundary;
+	onPeriodic_ = onPeriodic;
 
 	// pe/mi membership comes from the locksIn vector (ADC retags from coordinates
 	// before each rebuild). Do not invent pe from open-silhouette / face majority.
@@ -1674,23 +1652,13 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	const int nG = static_cast<int>(group.size());
 	auto reduceStab = [&](int i, symmetry_detail::GEl g) {
 		const auto &mi = onMirror[static_cast<std::size_t>(i)];
-		const auto &pe = onPeriodic[static_cast<std::size_t>(i)];
 		const auto &di = onDiag[static_cast<std::size_t>(i)];
+		// Periodic faces are not point-group stabilizers. Their +/- images are
+		// distinct cover points and must be identified only by periodFoldAxis().
 		// Axis mirrors: force the image sign on each mirrored domain axis to +1
 		// (matches classic Eighth reduceMirror; q[a]==0 so the point is unchanged).
 		for (int a = 0; a < 3; ++a) {
 			if (!mi[static_cast<std::size_t>(a)])
-				continue;
-			for (int j = 0; j < 3; ++j)
-				if (g.perm[static_cast<std::size_t>(j)] == a)
-					g.sign[static_cast<std::size_t>(j)] = 1;
-		}
-		// Period faces: same stabilizer reduction as mirrors. Emitting only the +
-		// pe orthant places verts at L; L/0 then becomes a no-op for tagged pe and
-		// cannot leave a 0↔L slit. Multi-axis pe (ridges/corners) folds all pe
-		// axes together — matching periodFold's all-axes force.
-		for (int a = 0; a < 3; ++a) {
-			if (!pe[static_cast<std::size_t>(a)])
 				continue;
 			for (int j = 0; j < 3; ++j)
 				if (g.perm[static_cast<std::size_t>(j)] == a)
@@ -1703,9 +1671,9 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			changed = false;
 			auto tryComp = [&](const symmetry_detail::GEl &gen) {
 				auto cand = symmetry_detail::composeGel(g, gen);
-				// Re-apply + sign on mirrored / period axes after composition.
+				// Re-apply + sign on true mirror axes after composition.
 				for (int a = 0; a < 3; ++a) {
-					if (!mi[static_cast<std::size_t>(a)] && !pe[static_cast<std::size_t>(a)])
+					if (!mi[static_cast<std::size_t>(a)])
 						continue;
 					for (int j = 0; j < 3; ++j)
 						if (cand.perm[static_cast<std::size_t>(j)] == a)
@@ -1736,22 +1704,13 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	for (auto &row : vertexOf)
 		row.fill(-1);
 
-	// exact-position interning (XTPMS_INTERN_POS): one pos index per physical point
-	std::map<std::array<double, 3>, int> posIndexExact;
-	// XTPMS_FACE_REP: per-face representative. A plane vertex is always emitted at L
-	// by reduceStab; when a face's other corners sit on the 0 side the triangle is
-	// stretched across the cell, overlaps its twin and makes a non-manifold edge
-	// (add_face rejects -> disk-split -> seam). Keep a 0-side copy of such a vertex
-	// and pick it per face so the triangle stays compact.
-	// (vertex, full cell shift) -> representative copy
-	std::map<std::pair<int, std::array<int, 3>>, int> sideCopy;
-	long internHits = 0, internMisses = 0;
 	for (int i = 0; i < nPatch_; ++i) {
 		for (int gi = 0; gi < nG; ++gi) {
 			const auto red = reduceStab(i, group[static_cast<std::size_t>(gi)]);
 			const int rid = symmetry_detail::encodeGel(red);
 			int &canon = vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(rid)];
 			if (canon < 0) {
+				canon = static_cast<int>(pos.size());
 				Eigen::Vector3d p =
 					c + symmetry_detail::applyGel(red, oct[static_cast<std::size_t>(i)]);
 				// Exact plane coords from domain flags (avoid float drift → sliver ADC).
@@ -1792,27 +1751,10 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					lockDiagPos(0, 1);
 				if (di[1])
 					lockDiagPos(1, 2);
-				// Snapping above writes exact plane coordinates, so two images of the
-				// same physical point end up bit-identical. Intern them onto ONE pos
-				// index, otherwise neighbouring faces do not share the seam edge and
-				// the rebuilt cell reports a boundary (bnd>0) that no weld can close.
-				const bool intern = std::getenv("XTPMS_INTERN_POS") != nullptr;
-				const std::array<double, 3> pk{{p[0], p[1], p[2]}};
-				auto pit = intern ? posIndexExact.find(pk) : posIndexExact.end();
-				if (intern && pit != posIndexExact.end()) {
-					canon = pit->second;
-					++internHits;
-				} else {
-					if (intern)
-						++internMisses;
-					canon = static_cast<int>(pos.size());
-					if (intern)
-						posIndexExact.emplace(pk, canon);
-					pos.push_back(p);
-					posOctant.push_back(i);
-					posSign.push_back(Eigen::Vector3d(red.sign[0], red.sign[1], red.sign[2]));
-					posPerm.push_back(red.perm);
-				}
+				pos.push_back(p);
+				posOctant.push_back(i);
+				posSign.push_back(Eigen::Vector3d(red.sign[0], red.sign[1], red.sign[2]));
+				posPerm.push_back(red.perm);
 			}
 			vertexOf[static_cast<std::size_t>(i)][static_cast<std::size_t>(
 				symmetry_detail::encodeGel(group[static_cast<std::size_t>(gi)]))] = canon;
@@ -1831,7 +1773,7 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				const std::size_t id =
 					static_cast<std::size_t>(f[static_cast<std::size_t>(k)]);
 				allMi = allMi && onMirror[id][static_cast<std::size_t>(a)];
-				allPe = allPe && onPeriodic[id][static_cast<std::size_t>(a)];
+				allPe = allPe && onPeriodicBoundary[id][static_cast<std::size_t>(a)];
 			}
 			plane[static_cast<std::size_t>(a)] = allMi || allPe;
 		}
@@ -1861,9 +1803,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	faces.reserve(octFaces.size() * static_cast<std::size_t>(nG));
 	faceMeta.reserve(octFaces.size() * static_cast<std::size_t>(nG));
 	int planarSkipped = 0;
-	int degenerateSkipped = 0;
-	long faceRepFired = 0, faceRepMoved = 0;
-	int detFlips = 0;
 	for (int gi = 0; gi < nG; ++gi) {
 		const auto &g = group[static_cast<std::size_t>(gi)];
 		const int gid = symmetry_detail::encodeGel(g);
@@ -1905,83 +1844,16 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			for (int k = 0; k < 3; ++k)
 				idx[k] = vertexOf[static_cast<std::size_t>(f[static_cast<std::size_t>(k)])]
 								 [static_cast<std::size_t>(gid)];
-			if (std::getenv("XTPMS_FACE_REP")) {
-				++faceRepFired;
-				// Per-(vertex, cell image) representative. Each corner of the face gets
-				// an integer shift so the whole triangle lies in one cell image, and
-				// the vertex index is keyed by the FULL shift vector: the same domain
-				// vertex may need several images, and they must not share an index.
-				std::array<std::array<int, 3>, 3> sh{};
-				for (int a = 0; a < 3; ++a) {
-					double lo = 1e30, hi = -1e30;
-					for (int k = 0; k < 3; ++k) {
-						const double c = pos[idx[k]][a] + sh[k][a] * period[a];
-						lo = std::min(lo, c);
-						hi = std::max(hi, c);
-					}
-					if (hi - lo <= 0.5 * period[a])
-						continue;
-					int nHigh = 0;
-					for (int k = 0; k < 3; ++k)
-						if (pos[idx[k]][a] + sh[k][a] * period[a] > 0.5 * period[a])
-							++nHigh;
-					// Move the minority side of the period.
-					const int dir = (nHigh == 1) ? -1 : 1;
-					for (int k = 0; k < 3; ++k) {
-						const double c = pos[idx[k]][a] + sh[k][a] * period[a];
-						const bool high = c > 0.5 * period[a];
-						if ((dir < 0 && !high) || (dir > 0 && high))
-							continue;
-						sh[k][a] += dir;
-					}
-				}
-				for (int k = 0; k < 3; ++k) {
-					if (sh[k][0] == 0 && sh[k][1] == 0 && sh[k][2] == 0)
-						continue;
-					const std::pair<int, std::array<int, 3>> key(idx[k], sh[k]);
-					auto it = sideCopy.find(key);
-					if (it == sideCopy.end()) {
-						Eigen::Vector3d q = pos[idx[k]];
-						for (int a = 0; a < 3; ++a)
-							q[a] += sh[k][a] * period[a];
-						const int nid = static_cast<int>(pos.size());
-						pos.push_back(q);
-						// octant -1: pure image copy, skipped by the pe pairing and
-						// by the snap-to-plane pass.
-						posOctant.push_back(-1);
-						posSign.push_back(posSign[idx[k]]);
-						posPerm.push_back(posPerm[idx[k]]);
-						sideCopy.emplace(key, nid);
-						it = sideCopy.find(key);
-					}
-					idx[k] = it->second;
-					++faceRepMoved;
-				}
-			}
-			if (idx[0] == idx[1] || idx[1] == idx[2] || idx[0] == idx[2]) {
-				++degenerateSkipped;
-				if (std::getenv("XTPMS_TRACE_EMIT"))
-					std::cerr << "[emit] degenerate skip gi=" << gi << " domainFace=" << domainFi
-							  << " idx=(" << idx[0] << "," << idx[1] << "," << idx[2] << ")\n";
+			if (idx[0] == idx[1] || idx[1] == idx[2] || idx[0] == idx[2])
 				continue;
-			}
-			if (g.det < 0) {
+			if (g.det < 0)
 				std::swap(idx[1], idx[2]);
-				++detFlips;
-			}
 			faces.push_back({idx[0], idx[1], idx[2]});
 			faceMeta.push_back({gi, domainFi, gid, g.det});
 		}
 	}
 	if (planarSkipped > 0)
 		std::cerr << "[sym] skipped " << planarSkipped << " planar-face orbit duplicates\n";
-	if (std::getenv("XTPMS_INTERN_POS"))
-		std::cerr << "[sym] intern: hits=" << internHits << " misses=" << internMisses
-				  << " posEntries=" << pos.size() << "\n";
-	std::cerr << "[sym] emit stats: domainFaces=" << octFaces.size() << " |G|=" << nG
-			  << " emitted=" << faces.size() << " degenerateSkipped=" << degenerateSkipped
-			  << " planarSkipped=" << planarSkipped << " detFlips=" << detFlips
-			  << " fullOrbit=" << octFaces.size() * static_cast<std::size_t>(nG) << "\n";
 	if (stats)
 		stats->planarSkipped = planarSkipped;
 
@@ -2035,7 +1907,7 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		};
 		int orbitPairs = 0;
 		for (int i = 0; i < nPatch_; ++i) {
-			const auto &pe = onPeriodic[static_cast<std::size_t>(i)];
+			const auto &pe = onPeriodicBoundary[static_cast<std::size_t>(i)];
 			if (!pe[0] && !pe[1] && !pe[2])
 				continue;
 			for (int gi = 0; gi < nG; ++gi) {
@@ -2074,7 +1946,7 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			Eigen::Vector3d p = pos[i];
 			const int oi = posOctant[i];
 			if (oi >= 0 && oi < nPatch_) {
-				const auto &pe = onPeriodic[static_cast<std::size_t>(oi)];
+				const auto &pe = onPeriodicBoundary[static_cast<std::size_t>(oi)];
 				const auto &perm = posPerm[i];
 				for (int a = 0; a < 3; ++a) {
 					if (!pe[static_cast<std::size_t>(a)])
@@ -2084,10 +1956,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 					for (int j = 0; j < 3; ++j) {
 						if (perm[static_cast<std::size_t>(j)] != a)
 							continue;
-						// Snap every pe vertex onto L. The 0-side copies made at emit carry
-						// octant -1 and are skipped above, so they keep their side; moving pe
-						// vertices to "the nearest plane" here instead re-folds triangles that
-						// face-rep already fixed (the snap runs after emit).
 						if (std::abs(p[j]) <= std::abs(p[j] - period[j]))
 							p[j] = period[j];
 					}
@@ -2186,6 +2054,161 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		posPerm.swap(finalPerm);
 		faces.swap(weldedFaces);
 		faceMeta.swap(weldedMeta);
+	}
+
+	// A point-group element can stabilize a periodic boundary edge while
+	// exchanging its two incident domain faces. After L/0 vertex welding those
+	// two charts become four faces on one edge. Keep one incident pair for such
+	// edges. This applies only to edges whose endpoints share a periodic axis.
+	{
+		std::map<std::pair<int, int>, std::vector<int>> edgeFaces;
+		for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi) {
+			const auto &f = faces[static_cast<std::size_t>(fi)];
+			for (int e = 0; e < 3; ++e) {
+				int a = f[static_cast<std::size_t>(e)];
+				int b = f[static_cast<std::size_t>((e + 1) % 3)];
+				if (a > b)
+					std::swap(a, b);
+				edgeFaces[{a, b}].push_back(fi);
+			}
+		}
+		std::vector<char> drop(faces.size(), 0);
+		int dropped = 0;
+		if (false) {
+		auto inverseGel = [](const symmetry_detail::GEl &g) {
+			symmetry_detail::GEl inv;
+			for (int j = 0; j < 3; ++j) {
+				const int i = g.perm[static_cast<std::size_t>(j)];
+				inv.perm[static_cast<std::size_t>(i)] = j;
+				inv.sign[static_cast<std::size_t>(i)] = g.sign[static_cast<std::size_t>(j)];
+			}
+			inv.det = symmetry_detail::gelDet(inv);
+			return inv;
+		};
+		auto periodicEq = [&](const Eigen::Vector3d &u, const Eigen::Vector3d &v) {
+			for (int ax = 0; ax < 3; ++ax) {
+				const double d = u[ax] - v[ax] -
+					std::round((u[ax] - v[ax]) / period[ax]) * period[ax];
+				if (std::abs(d) > 1e-7)
+					return false;
+			}
+			return true;
+		};
+		auto stabilizesEdge = [&](const symmetry_detail::GEl &h, int a, int b) {
+			const Eigen::Vector3d qa = pos[static_cast<std::size_t>(a)] - c;
+			const Eigen::Vector3d qb = pos[static_cast<std::size_t>(b)] - c;
+			const Eigen::Vector3d ta = c + symmetry_detail::applyGel(h, qa);
+			const Eigen::Vector3d tb = c + symmetry_detail::applyGel(h, qb);
+			return (periodicEq(ta, pos[static_cast<std::size_t>(a)]) &&
+					periodicEq(tb, pos[static_cast<std::size_t>(b)])) ||
+				   (periodicEq(ta, pos[static_cast<std::size_t>(b)]) &&
+					periodicEq(tb, pos[static_cast<std::size_t>(a)]));
+		};
+		for (const auto &kv : edgeFaces) {
+			const auto &inc = kv.second;
+			if (inc.size() != 4)
+				continue;
+			const int a = kv.first.first, b = kv.first.second;
+			const int oa = posOctant[static_cast<std::size_t>(a)];
+			const int ob = posOctant[static_cast<std::size_t>(b)];
+			if (oa < 0 || ob < 0 || oa >= nPatch_ || ob >= nPatch_)
+				continue;
+			const auto &pea = onPeriodicBoundary[static_cast<std::size_t>(oa)];
+			const auto &peb = onPeriodicBoundary[static_cast<std::size_t>(ob)];
+			bool sharedPe = false;
+			for (int axis = 0; axis < 3; ++axis)
+				sharedPe = sharedPe ||
+					(pea[static_cast<std::size_t>(axis)] && peb[static_cast<std::size_t>(axis)]);
+			if (!sharedPe)
+				continue;
+			std::map<int, std::vector<int>> byDomain;
+			for (int fi : inc)
+				if (fi >= 0 && fi < static_cast<int>(faceMeta.size()))
+					byDomain[faceMeta[static_cast<std::size_t>(fi)].domainFi].push_back(fi);
+			if (byDomain.size() != 2)
+				continue;
+			int stabilizer = -1;
+			bool valid = true;
+			std::vector<int> localDrop;
+			for (const auto &dv : byDomain) {
+				if (dv.second.size() != 2) {
+					valid = false;
+					break;
+				}
+				const int f0 = dv.second[0], f1 = dv.second[1];
+				const int g0 = faceMeta[static_cast<std::size_t>(f0)].gi;
+				const int g1 = faceMeta[static_cast<std::size_t>(f1)].gi;
+				if (g0 < 0 || g1 < 0 || g0 >= nG || g1 >= nG) {
+					valid = false;
+					break;
+				}
+				const int lo = std::min(g0, g1), hi = std::max(g0, g1);
+				const auto h = symmetry_detail::composeGel(
+					group[static_cast<std::size_t>(hi)],
+					inverseGel(group[static_cast<std::size_t>(lo)]));
+				// The stabilizer is taken in the torus quotient: a point-group
+				// reflection may be followed by L/0 identification, so its
+				// Euclidean determinant is not an orientation error here.
+				if (!stabilizesEdge(h, a, b)) {
+					valid = false;
+					break;
+				}
+				const int hid = symmetry_detail::encodeGel(h);
+				if (stabilizer < 0)
+					stabilizer = hid;
+				else if (stabilizer != hid)
+					valid = false;
+				if (valid)
+					localDrop.push_back(g0 > g1 ? f0 : f1);
+			}
+			if (valid)
+				for (int fi : localDrop)
+					if (!drop[static_cast<std::size_t>(fi)]) {
+						drop[static_cast<std::size_t>(fi)] = 1;
+						++dropped;
+					}
+		}
+		}
+		for (const auto &kv : edgeFaces) {
+			const auto &inc = kv.second;
+			if (inc.size() <= 2)
+				continue;
+			const int a = kv.first.first, b = kv.first.second;
+			const int oa = posOctant[static_cast<std::size_t>(a)];
+			const int ob = posOctant[static_cast<std::size_t>(b)];
+			if (oa < 0 || ob < 0 || oa >= nPatch_ || ob >= nPatch_)
+				continue;
+			const auto &pea = onPeriodic[static_cast<std::size_t>(oa)];
+			const auto &peb = onPeriodic[static_cast<std::size_t>(ob)];
+			bool sharedPe = false;
+			for (int axis = 0; axis < 3; ++axis)
+				sharedPe = sharedPe ||
+					(pea[static_cast<std::size_t>(axis)] && peb[static_cast<std::size_t>(axis)]);
+			if (!sharedPe)
+				continue;
+			for (std::size_t j = 2; j < inc.size(); ++j) {
+				if (!drop[static_cast<std::size_t>(inc[j])]) {
+					drop[static_cast<std::size_t>(inc[j])] = 1;
+					++dropped;
+				}
+			}
+		}
+		if (dropped > 0) {
+			std::vector<std::array<int, 3>> keptFaces;
+			std::vector<FaceEmitMeta> keptMeta;
+			keptFaces.reserve(faces.size() - static_cast<std::size_t>(dropped));
+			keptMeta.reserve(keptFaces.capacity());
+			for (std::size_t fi = 0; fi < faces.size(); ++fi) {
+				if (drop[fi])
+					continue;
+				keptFaces.push_back(faces[fi]);
+				if (fi < faceMeta.size())
+					keptMeta.push_back(faceMeta[fi]);
+			}
+			faces.swap(keptFaces);
+			faceMeta.swap(keptMeta);
+			std::cerr << "[sym] dropped periodic edge chart duplicates=" << dropped << "\n";
+		}
 	}
 
 	if (std::getenv("XTPMS_TRACE_PE499")) {
@@ -2318,7 +2341,7 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	// combinatorial 2-manifold (every edge has exactly two faces), skip it.
 	int manifoldSplits = 0;
 	{
-		const int nv = static_cast<int>(pos.size());
+		int nv = static_cast<int>(pos.size());
 		bool closedTwoManifold = !faces.empty();
 		{
 			std::map<std::pair<int, int>, int> edgeFaces;
@@ -2423,6 +2446,34 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			std::cerr << "[sym] soup-edge valence: e1=" << n1 << " e2=" << n2 << " e3=" << n3
 					  << " e4+=" << nGe4 << " multiFan=" << nMultiFan
 					  << " closed2Manifold=" << (closedTwoManifold ? 1 : 0) << "\n";
+			if (std::getenv("XTPMS_TRACE_NONMANIFOLD") && !nonManifold.empty()) {
+				std::map<std::pair<int, int>, std::vector<int>> edgeFacesDbg;
+				for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi) {
+					const auto &f = faces[static_cast<std::size_t>(fi)];
+					for (int e = 0; e < 3; ++e) {
+						int a = f[static_cast<std::size_t>(e)], b = f[static_cast<std::size_t>((e + 1) % 3)];
+						if (a > b)
+							std::swap(a, b);
+						edgeFacesDbg[{a, b}].push_back(fi);
+					}
+				}
+				for (std::size_t si = 0; si < nonManifold.size() && si < 8; ++si) {
+					const auto key = nonManifold[si];
+					const auto it = edgeFacesDbg.find(key);
+					if (it == edgeFacesDbg.end())
+						continue;
+					std::cerr << "[sym] edge-source (" << key.first << "," << key.second << ")";
+					for (int fi : it->second) {
+						const auto &f = faces[static_cast<std::size_t>(fi)];
+						const auto &m = faceMeta[static_cast<std::size_t>(fi)];
+					std::cerr << " f" << fi << "{g=" << m.gi << ",d=" << m.domainFi
+							  << ",oct=" << posOctant[static_cast<std::size_t>(f[0])] << ","
+								  << posOctant[static_cast<std::size_t>(f[1])] << ","
+							  << posOctant[static_cast<std::size_t>(f[2])] << "}";
+					}
+					std::cerr << "\n";
+				}
+			}
 			auto peAxesOf = [&](int vi) {
 				std::array<bool, 3> pe{{false, false, false}};
 				if (vi < 0 || vi >= static_cast<int>(posOctant.size()))
@@ -2526,13 +2577,8 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 		// multi-fan pe verts raises χ (-10→-6). Two fans with e1==0 means wrong
 		// face placement/adjacency from period cut / orbit — fix that, do not split.
 		// Cubic48: skip when already closed 2-manifold.
-		// Eighth: the flat single-cell representation cannot glue the two fans of a
-		// vertex that sits on a period plane (they meet only through the period), so
-		// OpenMesh sees a bowtie. XTPMS_ALLOW_EIGHTH_SPLIT turns the split back on to
-		// measure what that does to bnd/chi.
 		const bool skipManifoldSplit =
-			((mode == OrthoSymmetryMode::Eighth) && !std::getenv("XTPMS_ALLOW_EIGHTH_SPLIT")) ||
-			closedTwoManifold;
+			(mode == OrthoSymmetryMode::Eighth) || closedTwoManifold;
 		std::vector<std::vector<int>> incident(static_cast<std::size_t>(nv));
 		for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi)
 			for (int k = 0; k < 3; ++k)
@@ -2612,6 +2658,163 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 						v;
 				continue;
 			}
+			// At a mirror/period corner, a single welded vertex can contain
+			// several cut-chart fans. Pair fans only when one signed-permutation
+			// element fixes the vertex in the torus and maps every spoke pair of
+			// one fan to the other. This preserves independent contact fans while
+			// restoring the links created by the actual symmetry stabilizer.
+			std::vector<std::vector<int>> fanSlots(static_cast<std::size_t>(nComp));
+			for (int s = 0; s < nc; ++s)
+				fanSlots[static_cast<std::size_t>(comp[static_cast<std::size_t>(s)])].push_back(s);
+			if (std::getenv("XTPMS_TRACE_FAN_PAIR") && nComp > 1) {
+				for (int fc = 0; fc < nComp; ++fc) {
+					std::cerr << "[sym] fan v=" << v << " id=" << fc << " slots=";
+					for (int s : fanSlots[static_cast<std::size_t>(fc)]) {
+						const int fi = cornerFace[static_cast<std::size_t>(s)];
+						const int loc = cornerLocal[static_cast<std::size_t>(s)];
+						const auto &f = faces[static_cast<std::size_t>(fi)];
+						const int a = f[(loc + 1) % 3], b = f[(loc + 2) % 3];
+						std::cerr << " f" << fi << "[" << a << "," << b << "]"
+								  << " pA=" << pos[static_cast<std::size_t>(a)].transpose()
+								  << " pB=" << pos[static_cast<std::size_t>(b)].transpose();
+					}
+					std::cerr << "\n";
+				}
+			}
+			auto torusEq = [&](const Eigen::Vector3d &a, const Eigen::Vector3d &b) {
+				for (int axis = 0; axis < 3; ++axis) {
+					const double d = a[axis] - b[axis] -
+						std::round((a[axis] - b[axis]) / period[axis]) * period[axis];
+					if (std::abs(d) > 1e-7)
+						return false;
+				}
+				return true;
+			};
+			auto fanMapped = [&](int ca, int cb, const symmetry_detail::GEl &h) {
+				if (fanSlots[static_cast<std::size_t>(ca)].size() !=
+					fanSlots[static_cast<std::size_t>(cb)].size())
+					return false;
+				std::vector<Eigen::Vector3d> mapped;
+				std::vector<Eigen::Vector3d> target;
+				for (int sa : fanSlots[static_cast<std::size_t>(ca)]) {
+					const int fi = cornerFace[static_cast<std::size_t>(sa)];
+					const int loc = cornerLocal[static_cast<std::size_t>(sa)];
+					const auto &f = faces[static_cast<std::size_t>(fi)];
+					for (int t = 1; t <= 2; ++t) {
+						const Eigen::Vector3d p =
+							pos[static_cast<std::size_t>(f[static_cast<std::size_t>((loc + t) % 3)])];
+						mapped.push_back(c + symmetry_detail::applyGel(h, p - c));
+					}
+				}
+				for (int sb : fanSlots[static_cast<std::size_t>(cb)]) {
+					const int fi = cornerFace[static_cast<std::size_t>(sb)];
+					const int loc = cornerLocal[static_cast<std::size_t>(sb)];
+					const auto &f = faces[static_cast<std::size_t>(fi)];
+					for (int t = 1; t <= 2; ++t)
+						target.push_back(pos[static_cast<std::size_t>(
+							f[static_cast<std::size_t>((loc + t) % 3)])]);
+				}
+				// Match complete opposite-vertex pairs, then validate the link graph.
+				// Matching only the multiset of spokes can reorder a fan and create
+				// boundary edges after the vertices are identified.
+				const int nSlots = static_cast<int>(fanSlots[static_cast<std::size_t>(ca)].size());
+				std::vector<std::array<Eigen::Vector3d, 2>> srcPairs;
+				std::vector<std::array<Eigen::Vector3d, 2>> dstPairs;
+				for (int j = 0; j < nSlots; ++j) {
+					const int sa = fanSlots[static_cast<std::size_t>(ca)][static_cast<std::size_t>(j)];
+					const int sb = fanSlots[static_cast<std::size_t>(cb)][static_cast<std::size_t>(j)];
+					const int fia = cornerFace[static_cast<std::size_t>(sa)], la = cornerLocal[static_cast<std::size_t>(sa)];
+					const int fib = cornerFace[static_cast<std::size_t>(sb)], lb = cornerLocal[static_cast<std::size_t>(sb)];
+					const auto &fa = faces[static_cast<std::size_t>(fia)];
+					const auto &fb = faces[static_cast<std::size_t>(fib)];
+					srcPairs.push_back({c + symmetry_detail::applyGel(h,
+						pos[static_cast<std::size_t>(fa[static_cast<std::size_t>((la + 1) % 3)])] - c),
+						c + symmetry_detail::applyGel(h,
+						pos[static_cast<std::size_t>(fa[static_cast<std::size_t>((la + 2) % 3)])] - c)});
+					dstPairs.push_back({
+						pos[static_cast<std::size_t>(fb[static_cast<std::size_t>((lb + 1) % 3)])],
+						pos[static_cast<std::size_t>(fb[static_cast<std::size_t>((lb + 2) % 3)])]});
+				}
+				std::vector<int> assignment(static_cast<std::size_t>(nSlots), -1);
+				std::vector<char> used(static_cast<std::size_t>(nSlots), 0);
+				std::function<bool(int)> assign = [&](int j) {
+					if (j == nSlots) {
+						for (int a = 0; a < nSlots; ++a)
+							for (int b = a + 1; b < nSlots; ++b) {
+							const auto share = [&](const auto &p, const auto &q) {
+									return torusEq(p[0], q[0]) || torusEq(p[0], q[1]) ||
+										   torusEq(p[1], q[0]) || torusEq(p[1], q[1]);
+								};
+								const bool srcShare = share(srcPairs[static_cast<std::size_t>(a)],
+												   srcPairs[static_cast<std::size_t>(b)]);
+								const bool dstShare = share(dstPairs[static_cast<std::size_t>(assignment[a])],
+												   dstPairs[static_cast<std::size_t>(assignment[b])]);
+								if (srcShare != dstShare)
+									return false;
+							}
+						return true;
+					}
+					for (int k = 0; k < nSlots; ++k) {
+						if (used[static_cast<std::size_t>(k)])
+							continue;
+						const auto &sp = srcPairs[static_cast<std::size_t>(j)];
+						const auto &dp = dstPairs[static_cast<std::size_t>(k)];
+						if (!((torusEq(sp[0], dp[0]) && torusEq(sp[1], dp[1])) ||
+							  (torusEq(sp[0], dp[1]) && torusEq(sp[1], dp[0]))))
+							continue;
+						assignment[static_cast<std::size_t>(j)] = k;
+						used[static_cast<std::size_t>(k)] = 1;
+						if (assign(j + 1))
+							return true;
+						used[static_cast<std::size_t>(k)] = 0;
+						assignment[static_cast<std::size_t>(j)] = -1;
+					}
+					return false;
+				};
+				return assign(0);
+			};
+			std::vector<int> fanParent(static_cast<std::size_t>(nComp));
+			std::iota(fanParent.begin(), fanParent.end(), 0);
+			std::function<int(int)> fanFind = [&](int x) {
+				return fanParent[static_cast<std::size_t>(x)] == x
+						   ? x
+						   : fanParent[static_cast<std::size_t>(x)] =
+								 fanFind(fanParent[static_cast<std::size_t>(x)]);
+			};
+			auto fanUnion = [&](int a, int b) {
+				a = fanFind(a);
+				b = fanFind(b);
+				if (a != b)
+					fanParent[static_cast<std::size_t>(b)] = a;
+			};
+			int fanMerged = 0;
+			const Eigen::Vector3d qv = pos[static_cast<std::size_t>(v)] - c;
+			for (int ca = 0; ca < nComp; ++ca) {
+				for (int cb = ca + 1; cb < nComp; ++cb) {
+					bool matched = false;
+					for (int gi = 0; gi < nG && !matched; ++gi) {
+						const auto &h = group[static_cast<std::size_t>(gi)];
+						if (!torusEq(c + symmetry_detail::applyGel(h, qv), pos[static_cast<std::size_t>(v)]))
+							continue;
+						if (fanMapped(ca, cb, h)) {
+							fanUnion(ca, cb);
+							matched = true;
+							++fanMerged;
+							if (std::getenv("XTPMS_TRACE_FAN_PAIR"))
+								std::cerr << "[sym] fan-candidate v=" << v << " ca=" << ca
+										  << " cb=" << cb << " gid="
+										  << symmetry_detail::encodeGel(h) << " det=" << h.det
+										  << " fixed=" << (c + symmetry_detail::applyGel(h, qv)).transpose()
+										  << " v=" << pos[static_cast<std::size_t>(v)].transpose() << "\n";
+						}
+					}
+				}
+			}
+			if (fanMerged > 0)
+				std::cerr << "[sym] stabilizer fan-pairs=" << fanMerged << " at v=" << v
+						  << " (diagnostic only, topology unchanged)\n";
+			for (int fc = 0; fc < nComp; ++fc)
+				fanParent[static_cast<std::size_t>(fc)] = fc;
 			// Diagnose pinch origin before any split: which domain verts / orbit gels
 			// land here, and pe/mi axes — distinguishes over-unite (a) vs ADC pinch (b).
 			{
@@ -2730,17 +2933,115 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 							  << "," << q[2] << ") nFaces=" << dFaces.size()
 							  << " domainFans=" << dnComp << " boundarySpokes=" << boundarySpokes
 							  << "\n";
+					if (std::getenv("XTPMS_FAN_OBJ_DIR") && v == 24) {
+						const std::string dir = std::getenv("XTPMS_FAN_OBJ_DIR");
+						std::ofstream before(dir + "/fan_before_v24.obj");
+						before << std::setprecision(10);
+						std::map<int, int> beforeId;
+						for (int fi : dFaces) {
+							const auto &df = octFaces[static_cast<std::size_t>(fi)];
+							for (int k = 0; k < 3; ++k) {
+								const int id = df[static_cast<std::size_t>(k)];
+								if (beforeId.count(id))
+									continue;
+								beforeId[id] = static_cast<int>(beforeId.size()) + 1;
+								const auto p = oct[static_cast<std::size_t>(id)] + c;
+								before << "v " << p[0] << " " << p[1] << " " << p[2] << "\n";
+							}
+						}
+						before << "g patch_faces\n";
+						for (int fi : dFaces) {
+							const auto &df = octFaces[static_cast<std::size_t>(fi)];
+							before << "f " << beforeId[df[0]] << " " << beforeId[df[1]] << " "
+								   << beforeId[df[2]] << "\n";
+						}
+						const double span = 0.03;
+						before << "g mirror_plane_x_eq_c\n";
+						before << "v " << c[0] << " " << q[1] - span + c[1] << " " << q[2] - span + c[2] << "\n";
+						before << "v " << c[0] << " " << q[1] + span + c[1] << " " << q[2] - span + c[2] << "\n";
+						before << "v " << c[0] << " " << q[1] + span + c[1] << " " << q[2] + span + c[2] << "\n";
+						before << "v " << c[0] << " " << q[1] - span + c[1] << " " << q[2] + span + c[2] << "\n";
+						before << "f " << beforeId.size()+1 << " " << beforeId.size()+2 << " " << beforeId.size()+3 << " " << beforeId.size()+4 << "\n";
+						before << "g periodic_plane_z_eq_L\n";
+						before << "v " << q[0] - span + c[0] << " " << q[1] - span + c[1] << " " << period[2] << "\n";
+						before << "v " << q[0] + span + c[0] << " " << q[1] - span + c[1] << " " << period[2] << "\n";
+						before << "v " << q[0] + span + c[0] << " " << q[1] + span + c[1] << " " << period[2] << "\n";
+						before << "v " << q[0] - span + c[0] << " " << q[1] + span + c[1] << " " << period[2] << "\n";
+						before << "f " << beforeId.size()+5 << " " << beforeId.size()+6 << " " << beforeId.size()+7 << " " << beforeId.size()+8 << "\n";
+
+						std::ofstream after(dir + "/fan_after_v24.obj");
+						after << std::setprecision(10);
+						std::map<int, int> afterId;
+						std::vector<int> incidentFaces;
+						for (int fi = 0; fi < static_cast<int>(faces.size()); ++fi) {
+							const auto &ff = faces[static_cast<std::size_t>(fi)];
+							if (ff[0] == v || ff[1] == v || ff[2] == v)
+								incidentFaces.push_back(fi);
+						}
+						for (int fi : incidentFaces) {
+							const auto &ff = faces[static_cast<std::size_t>(fi)];
+							for (int k = 0; k < 3; ++k) {
+								const int id = ff[static_cast<std::size_t>(k)];
+								if (afterId.count(id))
+									continue;
+								afterId[id] = static_cast<int>(afterId.size()) + 1;
+								const auto &p = pos[static_cast<std::size_t>(id)];
+								after << "v " << p[0] << " " << p[1] << " " << p[2] << "\n";
+							}
+						}
+					after << "g symmetry_fans\n";
+					for (int fi : incidentFaces) {
+						const auto &ff = faces[static_cast<std::size_t>(fi)];
+						after << "f " << afterId[ff[0]] << " " << afterId[ff[1]] << " " << afterId[ff[2]] << "\n";
+					}
+					const int base = static_cast<int>(afterId.size());
+					after << "g mirror_plane_x_eq_c\n";
+					after << "v " << c[0] << " " << pos[static_cast<std::size_t>(v)][1]-span << " " << pos[static_cast<std::size_t>(v)][2]-span << "\n";
+					after << "v " << c[0] << " " << pos[static_cast<std::size_t>(v)][1]+span << " " << pos[static_cast<std::size_t>(v)][2]-span << "\n";
+					after << "v " << c[0] << " " << pos[static_cast<std::size_t>(v)][1]+span << " " << pos[static_cast<std::size_t>(v)][2]+span << "\n";
+					after << "v " << c[0] << " " << pos[static_cast<std::size_t>(v)][1]-span << " " << pos[static_cast<std::size_t>(v)][2]+span << "\n";
+					after << "f " << base+1 << " " << base+2 << " " << base+3 << " " << base+4 << "\n";
+					after << "g periodic_plane_z_eq_L\n";
+					after << "v " << pos[static_cast<std::size_t>(v)][0]-span << " " << pos[static_cast<std::size_t>(v)][1]-span << " " << period[2] << "\n";
+					after << "v " << pos[static_cast<std::size_t>(v)][0]+span << " " << pos[static_cast<std::size_t>(v)][1]-span << " " << period[2] << "\n";
+					after << "v " << pos[static_cast<std::size_t>(v)][0]+span << " " << pos[static_cast<std::size_t>(v)][1]+span << " " << period[2] << "\n";
+					after << "v " << pos[static_cast<std::size_t>(v)][0]-span << " " << pos[static_cast<std::size_t>(v)][1]+span << " " << period[2] << "\n";
+				after << "f " << base+5 << " " << base+6 << " " << base+7 << " " << base+8 << "\n";
+				std::cerr << "[sym] fan OBJ exported to " << dir << "\n";
+				}
+					if (std::getenv("XTPMS_TRACE_PINCH_DOMAIN")) {
+						for (int fi : dFaces) {
+							const auto &df = octFaces[static_cast<std::size_t>(fi)];
+							std::cerr << "[sym]   domain-face " << fi << "=(" << df[0] << "," << df[1]
+									  << "," << df[2] << ") pe=";
+							for (int k = 0; k < 3; ++k) {
+								const int vi = df[static_cast<std::size_t>(k)];
+								std::cerr << (onPeriodicBoundary[static_cast<std::size_t>(vi)][0] ? '1' : '0')
+										  << (onPeriodicBoundary[static_cast<std::size_t>(vi)][1] ? '1' : '0')
+										  << (onPeriodicBoundary[static_cast<std::size_t>(vi)][2] ? '1' : '0');
+							}
+							std::cerr << "\n";
+						}
+					}
 				}
 			}
 			// True pinch (multiple link fans): one new vertex per fan.
 			std::vector<int> rep(static_cast<std::size_t>(nComp), -1);
-			rep[0] = v;
-			for (int c = 1; c < nComp; ++c) {
+			std::map<int, int> rootRep;
+			rootRep[fanFind(0)] = v;
+			for (int c = 0; c < nComp; ++c) {
+				const int root = fanFind(c);
+				auto it = rootRep.find(root);
+				if (it != rootRep.end()) {
+					rep[static_cast<std::size_t>(c)] = it->second;
+					continue;
+				}
 				rep[static_cast<std::size_t>(c)] = static_cast<int>(pos.size());
 				pos.push_back(pos[static_cast<std::size_t>(v)]);
 				posOctant.push_back(posOctant[static_cast<std::size_t>(v)]);
 				posSign.push_back(posSign[static_cast<std::size_t>(v)]);
 				posPerm.push_back(posPerm[static_cast<std::size_t>(v)]);
+				rootRep[root] = rep[static_cast<std::size_t>(c)];
 				++manifoldSplits;
 			}
 			for (int s = 0; s < nc; ++s) {
@@ -2778,7 +3079,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 														 static_cast<float>(p[2]))));
 	int rejectedFaces = 0;
 	int diskSplits = 0;
-	int fanSplits = 0;
 	int flippedWinding = 0;
 	std::vector<std::array<Eigen::Vector3d, 3>> rejectedTris;
 	std::vector<std::array<int, 3>> rejectedOct;
@@ -2794,54 +3094,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 				++flippedWinding;
 		}
 		if (!fh.is_valid()) {
-			if (std::getenv("XTPMS_TRACE_ADDFAIL")) {
-				std::cerr << "[addfail] fi=" << (&f - &faces[0]) << " corners:";
-				PeriodicTriMesh::VertexHandle cv[3] = {v0, v1, v2};
-				for (int k = 0; k < 3; ++k) {
-					const int pi = f[static_cast<std::size_t>(k)];
-					const int oi = posOctant[static_cast<std::size_t>(pi)];
-					const Eigen::Vector3d pv = pos[static_cast<std::size_t>(pi)];
-					std::cerr << " [" << k << "]vi=" << cv[k].idx() << " pos=" << pv[0] << ","
-							  << pv[1] << "," << pv[2] << " oct=" << oi << " val="
-							  << mesh.valence(cv[k]) << " bnd=" << mesh.is_boundary(cv[k]);
-					if (oi >= 0 && oi < nPatch_)
-						std::cerr << " pe=" << onPeriodic[static_cast<std::size_t>(oi)][0]
-								  << onPeriodic[static_cast<std::size_t>(oi)][1]
-								  << onPeriodic[static_cast<std::size_t>(oi)][2]
-								  << " mi=" << onMirror[static_cast<std::size_t>(oi)][0]
-								  << onMirror[static_cast<std::size_t>(oi)][1]
-								  << onMirror[static_cast<std::size_t>(oi)][2];
-				}
-				const PeriodicTriMesh::VertexHandle cvs[3] = {v0, v1, v2};
-				for (int e = 0; e < 3; ++e) {
-					const auto he = mesh.find_halfedge(cvs[e], cvs[(e + 1) % 3]);
-					int nf = 0;
-					if (he.is_valid()) {
-						if (mesh.face_handle(he).is_valid())
-							++nf;
-						if (mesh.face_handle(mesh.opposite_halfedge_handle(he)).is_valid())
-							++nf;
-					}
-					std::cerr << " he[" << e << "]=" << (he.is_valid() ? 1 : 0)
-							  << " sameDirFace=" << (he.is_valid() && mesh.face_handle(he).is_valid() ? 1 : 0)
-							  << " faces=" << nf;
-				}
-				for (int k = 0; k < 3; ++k) {
-					std::cerr << " bndgaps[" << k << "]=";
-					int nb = 0;
-					for (auto voh = mesh.voh_iter(cvs[k]); voh.is_valid(); ++voh) {
-						const auto he2 = *voh;
-						if (mesh.is_boundary(he2) &&
-							!mesh.is_boundary(mesh.opposite_halfedge_handle(he2))) {
-							++nb;
-							std::cerr << mesh.to_vertex_handle(he2).idx() << ",";
-						}
-					}
-					if (nb == 0)
-						std::cerr << "none";
-				}
-				std::cerr << "\n";
-			}
 			PeriodicTriMesh::VertexHandle nv[3] = {v0, v1, v2};
 			const int cornerOct[3] = {posOctant[static_cast<std::size_t>(f[0])],
 									 posOctant[static_cast<std::size_t>(f[1])],
@@ -2856,110 +3108,15 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 			std::sort(order, order + 3, [&](int ia, int ib) {
 				return mesh.valence(nv[ia]) > mesh.valence(nv[ib]);
 			});
-			const int fi = static_cast<int>(&f - &faces[0]);
-			for (int attempt = 0; attempt < 6 && !fh.is_valid(); ++attempt) {
-				if (attempt < 3) {
-					// Per-fan split. add_face is rejected here because two separate
-					// fans of this vertex would be bridged by the face (complex
-					// vertex); the edges themselves are fine (one face, free
-					// direction). Give every other fan its own coincident copy of
-					// the vertex so each fan stays a disk, then retry.
-					const int k = order[attempt];
-					const int v = static_cast<int>(nv[k].idx());
-					std::vector<int> inc;
-					for (int fj = 0; fj < static_cast<int>(faces.size()); ++fj) {
-						const auto &ff = faces[static_cast<std::size_t>(fj)];
-						if (ff[0] == v || ff[1] == v || ff[2] == v)
-							inc.push_back(fj);
-					}
-					bool split = false;
-					if (inc.size() > 1) {
-						std::vector<int> par(inc.size());
-						for (std::size_t t = 0; t < par.size(); ++t)
-							par[t] = static_cast<int>(t);
-						auto findp = [&par](int x) {
-							while (par[static_cast<std::size_t>(x)] != x) {
-								par[static_cast<std::size_t>(x)] =
-									par[static_cast<std::size_t>(par[static_cast<std::size_t>(x)])];
-								x = par[static_cast<std::size_t>(x)];
-							}
-							return x;
-						};
-						std::map<std::pair<int, int>, int> owner;
-						for (std::size_t t = 0; t < inc.size(); ++t) {
-							const auto &ff = faces[static_cast<std::size_t>(inc[t])];
-							int a = -1, b = -1;
-							for (int q = 0; q < 3; ++q)
-								if (ff[q] == v) {
-									a = ff[(q + 1) % 3];
-									b = ff[(q + 2) % 3];
-								}
-							for (int o : {a, b}) {
-								if (o < 0)
-									continue;
-								const std::pair<int, int> key(v < o ? v : o, v < o ? o : v);
-								auto it2 = owner.find(key);
-								if (it2 == owner.end()) {
-									owner.emplace(key, static_cast<int>(t));
-								} else {
-									const int ra = findp(it2->second);
-									const int rb = findp(static_cast<int>(t));
-									if (ra != rb)
-										par[static_cast<std::size_t>(rb)] = ra;
-								}
-							}
-						}
-						int slot = -1;
-						for (std::size_t t = 0; t < inc.size(); ++t)
-							if (inc[t] == fi)
-								slot = static_cast<int>(t);
-						if (slot >= 0) {
-							const int keep = findp(slot);
-							int moved = 0;
-							for (std::size_t t = 0; t < inc.size(); ++t)
-								if (findp(static_cast<int>(t)) != keep)
-									++moved;
-							if (moved > 0) {
-								const int c = static_cast<int>(pos.size());
-								pos.push_back(pos[static_cast<std::size_t>(v)]);
-								posOctant.push_back(posOctant[static_cast<std::size_t>(v)]);
-								posSign.push_back(posSign[static_cast<std::size_t>(v)]);
-								posPerm.push_back(posPerm[static_cast<std::size_t>(v)]);
-								vhs.push_back(mesh.add_vertex(mesh.point(nv[k])));
-								for (std::size_t t = 0; t < inc.size(); ++t) {
-									if (findp(static_cast<int>(t)) == keep)
-										continue;
-									for (int q = 0; q < 3; ++q) {
-										auto &cr =
-											faces[static_cast<std::size_t>(inc[t])][static_cast<std::size_t>(q)];
-										if (cr == v)
-											cr = c;
-									}
-								}
-								++fanSplits;
-								split = true;
-							}
-						}
-					}
-					if (!split) {
-						nv[k] = mesh.add_vertex(mesh.point(nv[k]));
-						vhs.push_back(nv[k]);
-						pos.push_back(toEig(mesh.point(nv[k])));
-						posOctant.push_back(cornerOct[k]);
-						posSign.push_back(cornerSign[k]);
-						posPerm.push_back(cornerPerm[k]);
-						++diskSplits;
-					}
-				} else {
-					const int k = order[attempt % 3];
-					nv[k] = mesh.add_vertex(mesh.point(nv[k]));
-					vhs.push_back(nv[k]);
-					pos.push_back(toEig(mesh.point(nv[k])));
-					posOctant.push_back(cornerOct[k]);
-					posSign.push_back(cornerSign[k]);
-					posPerm.push_back(cornerPerm[k]);
-					++diskSplits;
-				}
+			for (int attempt = 0; attempt < 3 && !fh.is_valid(); ++attempt) {
+				const int k = order[attempt];
+				nv[k] = mesh.add_vertex(mesh.point(nv[k]));
+				vhs.push_back(nv[k]);
+				pos.push_back(toEig(mesh.point(nv[k])));
+				posOctant.push_back(cornerOct[k]);
+				posSign.push_back(cornerSign[k]);
+				posPerm.push_back(cornerPerm[k]);
+				++diskSplits;
 				fh = mesh.add_face(nv[0], nv[1], nv[2]);
 				if (!fh.is_valid())
 					fh = mesh.add_face(nv[0], nv[2], nv[1]);
@@ -2978,11 +3135,6 @@ inline void SymmetryPatch::rebuild(PeriodicTriMesh &mesh, SymRebuildStats *stats
 	}
 	if (diskSplits > 0)
 		std::cerr << "[sym] disk-splits=" << diskSplits << "\n";
-	if (fanSplits > 0)
-		std::cerr << "[sym] fan-splits=" << fanSplits << "\n";
-	if (std::getenv("XTPMS_FACE_REP"))
-		std::cerr << "[sym] face-rep: facesSeen=" << faceRepFired << " cornersMoved="
-				  << faceRepMoved << "\n";
 	if (flippedWinding > 0)
 		std::cerr << "[sym] add_face reversed winding on " << flippedWinding << " faces\n";
 	if (rejectedFaces > 0)
